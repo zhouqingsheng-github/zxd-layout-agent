@@ -1,0 +1,267 @@
+"""与搜索分离的几何验收、通路拓扑和面积账本；不宣称消防审查通过。"""
+
+from collections import Counter
+import math
+
+from shapely import STRtree, line_merge, prepare
+from shapely.geometry import LineString, Point, box, shape
+from shapely.ops import polygonize, unary_union
+
+from .model import parts
+
+AREA_TOL = 1e-7
+LENGTH_TOL = 1e-5
+
+
+def lines(geometry):
+    if geometry.is_empty:
+        return []
+    if geometry.geom_type in ("LineString", "LinearRing"):
+        return [geometry]
+    return [v for g in getattr(geometry, "geoms", ()) for v in lines(g)]
+
+
+def network_graph(centerlines):
+    graph = {}
+    for line in lines(unary_union(lines(centerlines))):
+        coords = [tuple(round(v, 6) for v in xy[:2]) for xy in line.coords]
+        for a, b in zip(coords, coords[1:]):
+            if a != b:
+                graph.setdefault(a, set()).add(b)
+                graph.setdefault(b, set()).add(a)
+    return graph
+
+
+def components(graph):
+    unseen, groups = set(graph), []
+    while unseen:
+        first = unseen.pop()
+        group, queue = {first}, [first]
+        for n in queue:
+            for v in graph[n]:
+                if v in unseen:
+                    unseen.remove(v)
+                    group.add(v)
+                    queue.append(v)
+        groups.append(group)
+    return groups
+
+
+def bridges(graph):
+    """迭代 Tarjan，避免大图递归深度溢出。"""
+    entered, low, parent, answer = {}, {}, {}, []
+    counter = 0
+    for root in graph:
+        if root in entered:
+            continue
+        entered[root] = low[root] = counter
+        counter += 1
+        parent[root] = None
+        stack = [(root, iter(graph[root]))]
+        while stack:
+            node, neighbors = stack[-1]
+            child = next(neighbors, None)
+            if child is None:
+                stack.pop()
+                p = parent[node]
+                if p is not None:
+                    low[p] = min(low[p], low[node])
+                    if low[node] > entered[p]:
+                        answer.append((p, node))
+            elif child != parent[node]:
+                if child in entered:
+                    low[node] = min(low[node], entered[child])
+                else:
+                    parent[child] = node
+                    entered[child] = low[child] = counter
+                    counter += 1
+                    stack.append((child, iter(graph[child])))
+    return answer
+
+
+def corridor_envelope(centerlines, width):
+    merged = line_merge(unary_union(lines(centerlines)))
+    return merged.buffer(width / 2, cap_style=3, join_style=2)
+
+
+def topology(centerlines, width):
+    graph = network_graph(centerlines)
+    groups = components(graph)
+    bridge_edges = bridges(graph)
+    faces = list(polygonize(unary_union(lines(centerlines))))
+    real = [p for p in faces if p.buffer(-width / 2).area > AREA_TOL]
+    support = corridor_envelope(unary_union([p.boundary for p in real]), width)
+    collapsed = sum(p.boundary.difference(support.buffer(LENGTH_TOL)).length > LENGTH_TOL
+                    for p in faces if p not in real)
+    return dict(connected=len(groups) == 1, components=len(groups),
+                bridges=len(bridge_edges), dead_ends=sum(len(v) == 1 for v in graph.values()),
+                real_cycles=len(real), collapsed_cycles=collapsed,
+                loop_ok=bool(graph) and len(groups) == 1 and not bridge_edges
+                        and bool(real) and collapsed == 0)
+
+
+def landing(room, width):
+    x, y, xx, yy = room.door.bounds
+    if room.front == "S":
+        return box(x, yy, xx, yy + width)
+    if room.front == "N":
+        return box(x, y - width, xx, y)
+    if room.front == "W":
+        return box(xx, y, xx + width, yy)
+    if room.front == "E":
+        return box(x - width, y, x, yy)
+    raise ValueError("未知房门朝向")
+
+
+def furniture_errors(room, rules):
+    errors = []
+    if room.count not in (1, 2, 3):
+        return ["床位数不在1至3范围"]
+    if room.net.is_empty or room.net.geom_type != "Polygon":
+        return ["净空间为空或不连续"]
+    if room.net.area + AREA_TOL < rules.area_per_bed * room.count:
+        errors.append("人均净面积不足")
+    for i, bed in enumerate(room.beds):
+        x, y, xx, yy = bed.bounds
+        dims = sorted((xx-x, yy-y))
+        required = sorted((rules.bed_width, rules.bed_length))
+        if any(abs(a-b) > LENGTH_TOL for a, b in zip(dims, required)) or abs(bed.area - math.prod(required)) > AREA_TOL:
+            errors.append("床实体尺寸错误")
+        if bed.difference(room.net).area > AREA_TOL:
+            errors.append("床不在房间净空间内")
+        if any(bed.intersection(b).area > AREA_TOL for b in room.beds[i+1:]):
+            errors.append("床实体重叠")
+    free = room.net.difference(unary_union(room.beds))
+    entry = landing(room, rules.bed_access)
+    if entry.difference(free).area > AREA_TOL:
+        return errors + ["门内净通路不足"]
+    radius = rules.bed_access / 2
+    core = free.buffer(-radius + LENGTH_TOL, join_style=2)
+    reachable = next((g for g in parts(core) if g.buffer(LENGTH_TOL).covers(entry.centroid)), None)
+    if reachable is None:
+        return errors + ["门内通路无法进入可达空间"]
+    # 通行者中心须到达床的真实边段；离床角至少半个通行净宽。
+    for bed in room.beds:
+        x, y, xx, yy = bed.bounds
+        targets = []
+        if yy-y >= 2*radius:
+            targets += [LineString([(a, y+radius), (a, yy-radius)]) for a in (x-radius, xx+radius)]
+        if xx-x >= 2*radius:
+            targets += [LineString([(x+radius, b), (xx-radius, b)]) for b in (y-radius, yy+radius)]
+        if not any(reachable.buffer(LENGTH_TOL*2).intersects(t) for t in targets):
+            errors.append("床侧或床尾缺少与门相连的净通路")
+    return errors
+
+
+def validate(floor, layout):
+    r, errors = floor.rules, []
+    try:
+        exit_markers = floor.exit_markers
+    except ValueError as error:
+        errors.append("出口合同无效："+str(error))
+        exit_markers = []
+    try:
+        floor.demolition
+    except (ValueError, KeyError, OSError) as error:
+        errors.append("拆改合同无效："+str(error))
+    corridor = layout.corridor
+    available = floor.available
+    prepare(available)
+    if corridor.is_empty or corridor.geom_type != "Polygon" or not corridor.is_valid:
+        errors.append("走廊为空、无效或不连通")
+    if not available.covers(corridor) and corridor.difference(available).area > AREA_TOL:
+        errors.append("走廊越界或侵占保护区域")
+    expected = corridor_envelope(layout.centerlines, r.corridor_width)
+    if expected.difference(corridor).area > AREA_TOL:
+        errors.append("中心线全宽包络未被走廊覆盖")
+    topo = topology(layout.centerlines, r.corridor_width)
+    if not topo["connected"] or (r.require_loop and not topo["loop_ok"]):
+        errors.append("走廊中心线不满足连通或闭环要求")
+    door_zone = corridor.buffer(LENGTH_TOL)
+    for marker in exit_markers:
+        if not door_zone.covers(Point(marker["point"])):
+            errors.append("已录入出口未接入走廊")
+    rooms = layout.rooms
+    tree = STRtree([v.envelope for v in rooms])
+    for i, room in enumerate(rooms):
+        tag = room.id or str(i+1)
+        local = furniture_errors(room, r)
+        if not room.envelope.is_valid or not room.net.is_valid or not room.door.is_valid:
+            local.append("房实体无效")
+        if not available.covers(room.envelope) and room.envelope.difference(available).area > AREA_TOL:
+            local.append("房间越界或侵占保护区域")
+        if room.net.difference(room.envelope).area > AREA_TOL:
+            local.append("净空间超出房实体")
+        nx, ny, nxx, nyy = room.net.bounds
+        thickness = {side: r.partition for side in ("W", "E", "S", "N")}
+        thickness[room.front] = r.corridor_wall
+        full_wall = box(nx-thickness["W"], ny-thickness["S"],
+                        nxx+thickness["E"], nyy+thickness["N"])
+        # 只验算缺失的墙条，等价于先裁整面墙再减房界，避免每间房都重裁整层保护几何。
+        if not room.envelope.covers(full_wall):
+            missing = full_wall.difference(room.envelope)
+            if (missing.area > AREA_TOL and
+                    missing.intersection(floor.boundary).difference(floor.obstacles).area > AREA_TOL):
+                local.append("隔墙或走廊墙厚度不足")
+        overlap = room.envelope.intersection(corridor)
+        if overlap.area > AREA_TOL and overlap.difference(room.door).area > AREA_TOL:
+            local.append("房间侵占走廊")
+        x, y, xx, yy = room.door.bounds
+        width = xx-x if room.front in ("S", "N") else yy-y
+        if width < r.door_width-LENGTH_TOL:
+            local.append("门净宽不足")
+        if room.door.intersection(floor.columns).area > AREA_TOL:
+            local.append("房门与柱体冲突")
+        contact = room.door.intersection(door_zone)
+        span = (contact.bounds[2]-contact.bounds[0] if room.front in ("S", "N")
+                else contact.bounds[3]-contact.bounds[1]) if not contact.is_empty else 0
+        if span < r.door_width-LENGTH_TOL:
+            local.append("门未以完整净宽接入走廊")
+        for j in tree.query(room.envelope):
+            if j > i and (room.net.intersection(rooms[j].envelope).area > AREA_TOL or
+                          rooms[j].net.intersection(room.envelope).area > AREA_TOL):
+                local.append(f"与房间{rooms[j].id or j+1}的净空间或墙冲突")
+        errors.extend(f"{tag}: {message}" for message in local)
+    regular = [v for v in rooms if v.count <= 2]
+    if regular:
+        fraction = sum(v.count == 1 for v in regular) / len(regular)
+        if not r.single_fraction_min-LENGTH_TOL <= fraction <= r.single_fraction_max+LENGTH_TOL:
+            errors.append("单人房比例不满足输入范围")
+    if not r.allow_residual_triples and any(v.count == 3 for v in rooms):
+        errors.append("配置不允许三人房")
+    return dict(passed=not errors, errors=errors, topology=topo,
+                fire_review="未验证：需要实际出口、适用规范及疏散距离",
+                known_exits=len(exit_markers))
+
+
+def metrics(floor, layout):
+    boundary = floor.boundary
+    fixed = floor.obstacles.intersection(boundary)
+    reserved = floor.public.intersection(boundary).difference(fixed)
+    forbidden = unary_union([shape(a["geometry"]) for a in floor.provenance.get("public_areas",[])
+                             if a["kind"]=="forbidden"]).intersection(reserved)
+    public = reserved.difference(forbidden)
+    available = boundary.difference(fixed.union(reserved))
+    net = unary_union([v.net for v in layout.rooms]).intersection(available)
+    doors = unary_union([v.door for v in layout.rooms]).intersection(available).difference(net)
+    walls = unary_union([v.envelope for v in layout.rooms]).intersection(available).difference(net.union(doors))
+    corridor = layout.corridor.intersection(available).difference(net.union(walls).union(doors))
+    leftover = available.difference(net.union(walls).union(doors).union(corridor))
+    areas = dict(boundary_m2=boundary.area, fixed_m2=fixed.area, public_m2=public.area,
+                 forbidden_m2=forbidden.area,
+                 available_m2=available.area, net_room_m2=net.area, room_wall_m2=walls.area,
+                 door_m2=doors.area, corridor_m2=corridor.area, leftover_m2=leftover.area)
+    ledger = fixed.area+public.area+forbidden.area+net.area+walls.area+doors.area+corridor.area+leftover.area
+    return dict(rooms=len(layout.rooms), beds=sum(v.count for v in layout.rooms),
+                room_mix=dict(Counter(str(v.count) for v in layout.rooms)), **areas,
+                net_utilization=net.area/available.area if available.area else 0,
+                gross_net_utilization=net.area/boundary.area,
+                ledger_error_m2=abs(ledger-boundary.area),
+                leftover_components=len([g for g in parts(leftover) if g.area > 0.1]),
+                small_leftover_m2=sum(g.area for g in parts(leftover) if g.area < floor.rules.area_per_bed))
+
+
+def quality_key(measurements):
+    """床位优先，同床时先减少低于最低单床面积的余量，再增加净房面积。"""
+    return (measurements["beds"], -round(measurements["small_leftover_m2"], 6),
+            round(measurements["net_room_m2"], 6))
