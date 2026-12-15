@@ -13,6 +13,7 @@ from .solver import compatible_layout, solve
 from .export import dxf, svg
 from .model import Floor, Layout
 from .refinement import refine
+from .marked import refine_marks
 from .validation import metrics, validate
 
 
@@ -42,6 +43,7 @@ def main():
     improve.add_argument("--seconds", type=float, default=60)
     improve.add_argument("--seed", type=int, default=0)
     improve.add_argument("--priority-zone", help="基线方案中优先搜索的剩余区 P1 或柱位 C1 等编号")
+    improve.add_argument("--marks", type=Path, help="当前方案指定的浪费标记快照")
     improve.add_argument("--export-dxf", action="store_true")
     check = commands.add_parser("verify")
     check.add_argument("--input", type=Path, required=True)
@@ -62,10 +64,14 @@ def main():
             baseline_path = args.result
             if args.output.resolve() == args.result.resolve():
                 raise ValueError("重排结果必须另存，保留原方案用于比较")
-            layout = refine(floor, compatible_layout(floor, previous),
-                            args.seconds, args.seed, progress, priority_zone=args.priority_zone)
+            base = compatible_layout(floor, previous)
+            if args.marks:
+                marks = json.loads(args.marks.read_text())
+                layout = refine_marks(floor, base, marks, args.seconds, progress)
+            else:
+                layout = refine(floor, base, args.seconds, args.seed, progress, priority_zone=args.priority_zone)
             elapsed = layout.diagnostics["refinement"]["seconds"]
-            strategy = "refine"
+            strategy = "marked" if args.marks else "refine"
         else:
             incumbent = None
             if args.incumbent is not None:

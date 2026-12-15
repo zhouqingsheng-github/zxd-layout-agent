@@ -1,9 +1,32 @@
 """Chat Completions 流式适配；保留真实工具调用，不展示模型内部思考。"""
 
 import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
 import json
 
 import httpx
+
+
+@asynccontextmanager
+async def _open_stream(client, config, payload, timeout):
+    # 只有连接尚未建立时可以自动重试。已发送的请求即使未收到首字也不能自动重放。
+    deadline = asyncio.get_running_loop().time() + timeout
+    async with AsyncExitStack() as stack:
+        for attempt in range(2):
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise httpx.ConnectTimeout("连接预算耗尽")
+            try:
+                stream = client.stream("POST", config["base_url"] + "/chat/completions",
+                    headers={"Authorization": "Bearer " + config["api_key"], "Content-Type": "application/json"},
+                    json=payload, timeout=httpx.Timeout(timeout, connect=remaining if attempt else min(30, remaining)))
+                response = await stack.enter_async_context(stream)
+                break
+            except (httpx.ConnectTimeout, httpx.ConnectError):
+                if attempt or deadline - asyncio.get_running_loop().time() < 1:
+                    raise
+                await asyncio.sleep(.4)
+        yield response
 
 
 async def complete(config, messages, tools=None, on_text=None, connection_test=False):
@@ -24,11 +47,8 @@ async def complete(config, messages, tools=None, on_text=None, connection_test=F
     usage={}
     completed=False
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout,connect=10),follow_redirects=False,
-                                     trust_env=False) as client:
-            async with client.stream("POST",config["base_url"]+"/chat/completions",
-                headers={"Authorization":"Bearer "+config["api_key"],"Content-Type":"application/json"},
-                json=payload) as response:
+        async with httpx.AsyncClient(timeout=timeout,follow_redirects=False,trust_env=False) as client:
+            async with _open_stream(client, config, payload, timeout) as response:
                 if response.status_code!=200:
                     raw=(await response.aread()).decode("utf-8",errors="replace")[:3000]
                     detail=""
@@ -80,8 +100,12 @@ async def complete(config, messages, tools=None, on_text=None, connection_test=F
                             completed=True
     except asyncio.CancelledError:
         raise
+    except httpx.ConnectTimeout as error:
+        raise ValueError("连接模型服务超时，请检查网络后重试") from error
+    except httpx.ReadTimeout as error:
+        raise ValueError("等待模型回复超时，未自动重复发送请求") from error
     except httpx.TimeoutException as error:
-        raise ValueError("模型响应超时，可以重试或调整超时设置") from error
+        raise ValueError("模型请求传输超时，请稍后重试") from error
     except httpx.HTTPError as error:
         raise ValueError("模型连接失败，请核对网络、服务地址和配置") from error
     if not completed:

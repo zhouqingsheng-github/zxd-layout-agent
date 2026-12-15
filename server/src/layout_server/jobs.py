@@ -13,6 +13,8 @@ import time
 from layout_core.model import Floor, Layout
 from layout_core.validation import metrics, quality_key, validate
 from .storage import atomic_json, new_id, now, read_json
+from .editing import STATE_FIELDS
+from .waste_marks import remeasure_marks, selected_marks
 
 
 TERMINAL={"completed","canceled","timed_out","failed","unknown"}
@@ -53,6 +55,11 @@ class JobManager:
             baseline=project.get("latest_result_id") if request.use_best or request.mode=="refine" else None
             if request.mode=="refine" and baseline is None:
                 raise ValueError("尚无可继续优化的完整方案")
+            marks = []
+            if request.waste_mark:
+                if request.mode != "refine" or priority_zone is not None:
+                    raise ValueError("标记优化只能在当前方案上重排")
+                marks = selected_marks(self.repo, project_id, request.waste_mark)
             ident=new_id()
             result_id=new_id()
             self.repo.job_dir(ident,create=True)
@@ -64,6 +71,10 @@ class JobManager:
                        result_id=None,seed=request.seed,baseline_result_id=baseline)
             if priority_zone is not None:
                 value["priority_zone"]=priority_zone
+            if marks:
+                atomic_json(self.repo.job_dir(ident)/"marks.json",marks)
+                value["mark_numbers"]=[m["number"] for m in marks]
+                value["stage"]="等待标记区域重排"
             self.repo.save_job(value)
             control=dict(cancel=threading.Event(),process=None,started=None)
             with self.lock:
@@ -121,6 +132,8 @@ class JobManager:
                 command.extend(["--result" if value["mode"]=="refine" else "--incumbent",str(baseline)])
             if value.get("priority_zone") is not None:
                 command.extend(["--priority-zone",value["priority_zone"]])
+            if value.get("mark_numbers"):
+                command.extend(["--marks",str(self.repo.job_dir(ident)/"marks.json")])
             environment=os.environ.copy()
             environment["PYTHONPATH"]=str(Path(__file__).resolve().parents[1])
             environment["PYTHONIOENCODING"]="utf-8"
@@ -190,22 +203,43 @@ class JobManager:
             atomic_json(output,report)
             with self.repo.lock:
                 project=self.repo.project(value["project_id"])
+                if control["cancel"].is_set():
+                    self._finish(value,"canceled","已取消，保留已有方案")
+                    return
                 if project["revision_id"]!=value["revision_id"]:
                     raise ValueError("求解期间图纸版本发生变化，结果仅另存")
                 # 单纯生成新方案也不得用更差结果替换当前最好方案。
                 previous=project.get("latest_result_id")
+                if value.get("mark_numbers") and previous!=value["baseline_result_id"]:
+                    raise ValueError("标记所属方案已变化，未覆盖当前方案")
                 retained=False
                 if previous:
                     old=read_json(self.repo.result_dir(project["id"],previous)/"report.json")
                     old_measurements=metrics(floor,Layout.from_dict(old["layout"]))
                     retained=quality_key(actual) < quality_key(old_measurements)
+                    if value.get("mark_numbers"):
+                        changes=layout.diagnostics["refinement"]["marked_changes"]
+                        if (sum(c["gain"] for c in changes)!=actual["beds"]-old_measurements["beds"]
+                                or [c["number"] for c in changes]!=value["mark_numbers"]):
+                            raise ValueError("标记区域的床位变化与复核结果不一致")
+                        retained=actual["beds"]<=old_measurements["beds"]
+                        value.update(marked_changes=changes,baseline_beds=old_measurements["beds"],retained_previous=retained)
+                        if not retained:
+                            remeasure_marks(self.repo,project["id"],previous,result_id,floor,layout)
+                            history=project.get("edit_history",[])+[{k:project.get(k) for k in STATE_FIELDS}]
+                            project.update(edit_history=history[-30:],can_undo=True)
                 if not retained:
                     project.update(latest_result_id=result_id,has_layout=True,reference=False)
                     self.repo.save_project(project)
             value.update(metrics=actual,validation=check,result_id=result_id)
             value["events"].append(dict(stage="独立几何校验与 DXF 回读完成",received_at=now(),
                                         beds=actual["beds"],retained_previous=retained))
-            self._finish(value,"completed","已完成，保留更优已有方案" if retained else "独立几何校验与 DXF 回读完成")
+            if value.get("mark_numbers"):
+                gain=actual["beds"]-value["baseline_beds"]
+                stage="未找到增床组合，保留原方案" if retained else f"标记重排增加 {gain} 床，已校验，可撤销"
+            else:
+                stage="已完成，保留更优已有方案" if retained else "独立几何校验与 DXF 回读完成"
+            self._finish(value,"completed",stage)
         except Exception as error:
             with (self.repo.job_dir(ident)/"error.log").open("a",encoding="utf-8") as log:
                 log.write(type(error).__name__+": "+str(error)+"\n")

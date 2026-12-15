@@ -16,7 +16,7 @@ from layout_core.validation import metrics, validate
 from .contracts import (CapabilitiesVO, ChatHistoryVO, ChatMessageDTO, ChatRunVO,
                         DemolitionPreviewDTO, DemolitionPreviewVO, DrawingEditDTO,
                         ExampleVO, JobDTO, JobVO, LayoutVO, MetricsVO, ModelSettingsDTO,
-                        ModelSettingsVO, ProjectVO, ResultVO, ReviewDTO, RulesUpdateDTO, SceneVO)
+                        ModelSettingsVO, ProjectVO, ResultVO, ReviewDTO, RulesUpdateDTO, SceneVO, WasteMarkDTO)
 from .chat import ChatService
 from .chat_tools import ChatTools
 from .editing import DrawingEditor
@@ -25,6 +25,7 @@ from .model_client import complete
 from .model_settings import ModelSettings
 from .projects import ProjectService
 from .storage import Repository, read_json
+from .waste_marks import update_marks
 
 
 class HealthVO(BaseModel):
@@ -199,7 +200,7 @@ def create_app(root, token, examples_root=None, origins=None):
 
     @app.post("/api/projects/{project_id}/chat/messages",response_model=ResultVO[ChatRunVO])
     async def chat_message(project_id: str, request: ChatMessageDTO):
-        return dict(data=await chat.start(project_id,request.text,request.mode,request.reference_check))
+        return dict(data=await chat.start(project_id,request.text,request.mode,request.reference_check,request.waste_mark))
 
     @app.get("/api/projects/{project_id}/chat/runs/{run_id}",response_model=ResultVO[ChatRunVO])
     def chat_run(project_id: str,run_id: str):
@@ -212,6 +213,10 @@ def create_app(root, token, examples_root=None, origins=None):
     @app.get("/api/projects/{project_id}/layout",response_model=ResultVO[LayoutVO])
     def layout(project_id: str, result_id: str | None=None):
         return dict(data=projects.layout(project_id,result_id))
+
+    @app.post("/api/projects/{project_id}/results/{result_id}/waste-marks",response_model=ResultVO[list[dict]])
+    def edit_waste_marks(project_id: str, result_id: str, request: WasteMarkDTO):
+        return dict(data=update_marks(projects.repo,project_id,result_id,request))
 
     @app.get("/api/projects/{project_id}/regions",response_model=ResultVO[list[RegionVO]])
     def regions(project_id: str):

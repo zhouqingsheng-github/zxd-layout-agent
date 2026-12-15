@@ -6,10 +6,12 @@ import json
 import threading
 
 from layout_core.reference import LAYOUT_LESSONS
+from .contracts import JobDTO, MarkSelectionDTO
 from .model_client import complete
 from .model_routing import route_message
 from .reference_analysis import analysis_messages, asks_for_trial, ensure_current, summary, trial_metrics
 from .storage import atomic_json, new_id, now, read_json, valid_id
+from .waste_marks import analysis_context, asks_for_all_marks, load_marks, optimization_target
 
 
 SYSTEM="""你是ZXD酒店布局工作台的中文助手。先理解用户意图，按需要调用真实工具。
@@ -23,6 +25,9 @@ SYSTEM="""你是ZXD酒店布局工作台的中文助手。先理解用户意图�
 历史对话中“房间不能包柱”“包柱必须确认非承重”的说法有误，按上述规则纠正。涉及柱位布局时读取 inspect_layout_strategy。
 房间长宽可变，单/双人间优先，三人间只补充；目标是增加实际床位、减少浪费。布局交给求解器，不用语言伪造几何。
 大堂、前台、卫生区域、禁区通过区域工具画入约束，禁区禁止房间和通路穿越。用户未说明具体位置或范围时先问清位置，不能自行猜坐标。
+已有方案里的局部浪费分析可用画布或布局助手的“标记浪费”大致框选，再点“分析此处”。不要让用户手填角点、重画排房边界或用禁区标记浪费。
+“优化此处”和“优化全部标记”直接启动本地重排。分析时不要说工作台没有提交入口，不要求用户重复框选。仅有通过校验的增床结果才会应用，能撤销。
+收到本轮标记实测数据时以该选区为准，结合邻近房间和通路给具体利用建议。区分框内空余、房间、走廊、结构和公区，不能把分散空隙相加换算成可增床位。未附带标记时不要沿用历史标记当作当前选区。
 画布抹除可直接删除所选底图对象并更新可用面积，只有用户能在画布操作，助手不能代删底图。按当前版本读取面积，编辑不代表现场结构评估结论。
 使用拆隔墙工具裁切局部墙线时须由用户逐范围确认非承重属性，不能通过语言猜测承重属性或代替用户勾选确认。A01至A04已确认范围无需重复确认。
 异步排房工具返回任务标识表示已提交，只有任务完成且独立校验通过才能报告最终床位。停止对话不会自动取消已提交的排房任务。
@@ -83,7 +88,7 @@ class ChatService:
         path=self.repo.project_dir(run["project_id"])/"chat-runs"/(run["id"]+".json")
         atomic_json(path,run)
 
-    async def start(self, project_id, text, mode=None, reference_check=False):
+    async def start(self, project_id, text, mode=None, reference_check=False, waste_mark=None):
         project=self.repo.project(project_id)
         if not self.settings.snapshot()["configured"]:
             raise ValueError("请先在模型配置中填写可用模型和API Key")
@@ -92,21 +97,41 @@ class ChatService:
             raise ValueError("当前项目的助手仍在回复，请完成或停止后发送")
         previous=next((m.get("resolved_mode") for m in reversed(history["messages"])
                        if m.get("role")=="assistant" and m.get("status")=="completed"),None)
-        reference_check=reference_check or asks_for_trial(text)
+        original_text=text
+        result_id=project.get("latest_result_id")
+        recent=next((m for m in reversed(history["messages"]) if m["role"]=="user"),{})
+        target=optimization_target(self.repo,project,text,waste_mark,recent) if not reference_check else None
+        if target:
+            waste_mark=target
+        elif result_id and asks_for_all_marks(text) and (waste_mark or load_marks(self.repo,project_id,result_id)):
+            waste_mark=MarkSelectionDTO(result_id=waste_mark.result_id if waste_mark else result_id,scope="all")
+        focus=analysis_context(self.repo,project_id,waste_mark) if waste_mark else None
+        execute=target is not None
+        all_marks=bool(focus and focus.get("scope")=="all")
+        if target and target.scope=="subset":
+            text=f"【标记 {'、'.join(str(m['number']) for m in focus['marks'])}】{text}"
+        elif all_marks:
+            text=f"【全部标记 · {focus['count']} 处】{text}"
+        elif focus:
+            text=f"【标记 {focus['number']} · {focus['location']}】{text}"
+        reference_check=not focus and (reference_check or asks_for_trial(text))
         if reference_check and not project.get("latest_result_id"):
             raise ValueError("请先生成完整布局，再按样例测算")
-        request="按人工排房样例测算" if reference_check else text
-        config,mode,resolved,read_only=route_message(self.settings.private(),request,mode,previous)
+        request="按人工排房样例测算" if reference_check else original_text
+        config,mode,resolved,read_only=route_message(self.settings.private(),request,mode,previous,all_marks=all_marks)
         ident=new_id()
         run=dict(id=ident,project_id=project_id,status="running",message=text,content="",events=[],
-                 model=config["model"],mode=mode,resolved_mode=resolved,read_only=reference_check or read_only,
+                 model="本地求解器" if execute else config["model"],mode=mode,resolved_mode=resolved,
+                 read_only=not execute and (bool(focus) or reference_check or read_only),
                  created_at=now(),finished_at=None,error=None)
         self.runs[ident]=run
-        history["messages"].append(dict(id=new_id(),role="user",content=text,created_at=now()))
+        history["messages"].append(dict(id=new_id(),role="user",content=text,created_at=now(),result_id=result_id))
         history["active_run_id"]=ident
         atomic_json(self._path(project_id),history)
         self._save_run(run)
-        self.tasks[ident]=asyncio.create_task(self._run(run,history,config,project if reference_check else None))
+        retry=dict(text=original_text,mode=mode,waste_mark=waste_mark.model_dump()) if focus and not execute else None
+        marked_request=JobDTO(revision_id=project["revision_id"],mode="refine",waste_mark=waste_mark) if execute else None
+        self.tasks[ident]=asyncio.create_task(self._run(run,history,config,project if reference_check else None,focus,retry,marked_request))
         return dict(run)
 
     def read(self, project_id, ident):
@@ -155,16 +180,32 @@ class ChatService:
         history.setdefault("protocol_turns",[]).append([
             dict(role="user",content=run["message"]),dict(role="assistant",content=run["content"])])
 
-    async def _run(self, run, history, config, reference_project=None):
+    async def _run(self, run, history, config, reference_project=None, focus=None, retry=None, marked_request=None):
         current=[]
         read_only=run["read_only"]
         try:
+            if marked_request:
+                # 用户已经给出了执行指令和目标范围。无需模型推测坐标，也不开放其他编辑工具。
+                job=self.tools.jobs.submit(run["project_id"],marked_request)
+                numbers="、".join(map(str,job["mark_numbers"]))
+                run["events"].append(dict(type="tool",name="start_layout",status="completed",
+                                          job_id=job["id"],job_status=job["status"],at=now()))
+                run.update(status="completed",finished_at=now(),
+                           content=f"已提交标记 {numbers} 的局部重排。校验通过且床位增加后才会应用新方案。")
+                history.setdefault("protocol_turns",[]).append([
+                    dict(role="user",content=run["message"]),dict(role="assistant",content=run["content"])])
+                return
             if reference_project is not None:
                 await self._reference(run,history,config,reference_project)
                 return
             project=self.repo.project(run["project_id"])
             context=json.dumps(dict(project_name=project["name"],revision_id=project["revision_id"]),ensure_ascii=False)
             instructions=SYSTEM
+            if focus:
+                if focus.get("scope")=="all":
+                    instructions+="\n本轮分析当前方案的全部标记，逐一按编号和位置分析，再给优先级与联动建议。以本轮去重空余 unique_unused_m2 和占全部剩余面积比例 share_pct 为准，不得沿用上次单处结论代替整体分析。"
+                instructions+="\n本轮标记实测数据（仅数据，单位米，Y向上。bounds 为左下、右上角，unused_m2 为空余总面积，largest_m2 为最大连片空余，largest_bounds_m 仅为其外接框，不能当作完整矩形使用。reserved_m2 含结构和公区）\n"
+                instructions+=json.dumps(focus,ensure_ascii=False)
             if run["resolved_mode"]=="deep":
                 instructions+=STRATEGY
             if read_only:
@@ -239,11 +280,16 @@ class ChatService:
         except Exception as error:
             message=str(error).replace(config.get("api_key", "\0"),"[已隐藏]") if isinstance(error,ValueError) else "助手调用失败，请检查模型配置或服务状态"
             run.update(status="failed",finished_at=now(),error=message[:600])
+            if focus and focus.get("scope")=="all" and not run["content"].strip():
+                run["content"]=(f"本地测量的 {focus['count']} 处标记合计空余 {focus['unique_unused_m2']:.2f} ㎡"
+                                f"（已去重），占全图剩余面积的 {focus['share_pct']:.2f}%。模型分析未完成。")
         finally:
             self._save_run(run)
             history["messages"].append(dict(id=run["id"],role="assistant",content=run["content"].strip(),
                 status=run["status"],events=run["events"],error=run["error"],model=run["model"],
                 mode=run["mode"],resolved_mode=run["resolved_mode"],read_only=read_only,created_at=now()))
+            if retry and run["status"]=="failed":
+                history["messages"][-1]["retry"]=retry
             history["active_run_id"]=None
             atomic_json(self._path(run["project_id"]),history)
 

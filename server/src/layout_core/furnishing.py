@@ -3,7 +3,7 @@
 from itertools import chain
 
 from shapely.affinity import affine_transform
-from shapely.geometry import box
+from shapely.geometry import LineString, box
 
 from .model import Room
 from .validation import AREA_TOL, furniture_errors
@@ -44,7 +44,7 @@ def _around_column(net_box, count, rules):
                 yield beds, doors
 
 
-def make_room(floor, front, start, face, width, depth, count):
+def make_room(floor, front, start, face, width, depth, count, *, corridor=None):
     r = floor.rules
     matrix = transform(front, start, face)
     def to_world(g):
@@ -79,6 +79,14 @@ def make_room(floor, front, start, face, width, depth, count):
                 for sy in dict.fromkeys((y, yy-count*bh)):
                     beds = [box(sx, sy+i*bh, sx+bw, sy+(i+1)*bh) for i in range(count)]
                     placements.append((beds, (door_x,)))
+    # 临走廊的窄长房：一侧顺墙两床，另一侧靠后放一床，入口留在单床前方。
+    if (corridor is not None and count == 3 and d >= 2*r.bed_length and
+            w >= 2*r.bed_width+r.bed_access):
+        for pair, single, door in ((x, xx-r.bed_width, xx-r.door_width/2),
+                                   (xx-r.bed_width, x, x+r.door_width/2)):
+            beds = [box(pair, y+i*r.bed_length, pair+r.bed_width, y+(i+1)*r.bed_length) for i in (0,1)]
+            beds.append(box(single, yy-r.bed_length, single+r.bed_width, yy))
+            placements.append((beds, (door,)))
     variants = placements if clear else chain(placements, _around_column(net_box, count, r))
     for beds, doors in variants:
         world_beds = [to_world(b) for b in beds]
@@ -87,12 +95,17 @@ def make_room(floor, front, start, face, width, depth, count):
         for door_x in doors:
             if not x+r.door_width/2-1e-7 <= door_x <= xx-r.door_width/2+1e-7:
                 continue
+            if corridor is not None:
+                # 标记区可能越过走廊转角。仅门洞这一段必须全宽接上现有走廊。
+                opening = to_world(LineString([(door_x-r.door_width/2, 0), (door_x+r.door_width/2, 0)]))
+                if not corridor.covers(opening):
+                    continue
             door = to_world(box(door_x-r.door_width/2, -0.00002,
                                 door_x+r.door_width/2, r.corridor_wall))
             if not clear and door.intersection(floor.columns).area > AREA_TOL:
                 continue
             room = Room(envelope, net, door, world_beds, front)
             # 无柱矩形的两种构造已提供连续通道；有柱时逐一验算连通分量。
-            if clear or not furniture_errors(room, r):
+            if (clear and corridor is None) or not furniture_errors(room, r):
                 return room
     return None

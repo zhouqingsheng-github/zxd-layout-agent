@@ -183,14 +183,19 @@ class DrawingEditor:
                         (selection is not None and selection.buffer(1e-6).covers(room.envelope))}
                 groups=self._source_groups(scene)
                 selected_handles=set()
+                guides=scene["floor"]["erasure_guides"]
+                remnants=[]
                 if request.target_type=="source":
                     target=next((e for e in scene["entities"] if e["id"]==request.target_id),None)
                     if target is None:
                         raise ValueError("底图对象不存在或已经抹除")
                     selected_handles.add(target["source_handle"])
+                elif request.target_type=="remnant":
+                    remnants=[item for item in guides["remnants"] if item["id"]==request.target_id]
                 elif selection is not None and request.include_source:
                     visible_layers={v["name"] for v in scene["layers"] if v["visible"]}
                     frame=selection.buffer(1e-6)
+                    remnants=[item for item in guides["remnants"] if frame.covers(shape(item["geometry"]))]
                     for handle,group in groups.items():
                         if not any(e["layer"] in visible_layers for e in group):
                             continue
@@ -200,14 +205,17 @@ class DrawingEditor:
                         xs=[p[0] for p in coordinates]
                         ys=[p[1] for p in coordinates]
                         bounds=box(min(xs)-1e-8,min(ys)-1e-8,max(xs)+1e-8,max(ys)+1e-8)
-                        if frame.covers(bounds):
+                        tip=guides["tips"].get(handle)
+                        if frame.covers(bounds) or (tip is not None and frame.covers(Point(tip))):
                             selected_handles.add(handle)
-                if not deleted_areas and not removed_rooms and not selected_handles and not removed_exits:
+                if not deleted_areas and not removed_rooms and not selected_handles and not removed_exits and not remnants:
                     raise ValueError("框内没有完整对象，请点选线条或将整个图块框入")
                 if len(selected_handles)>1000:
                     raise ValueError("一次最多抹除1000个底图对象，请缩小框选范围")
-                if selected_handles:
-                    edited_base=erase_sources(floor,scene,value,selected_handles,operation)
+                if selected_handles or remnants:
+                    edited_base=erase_sources(floor,scene,value,selected_handles,operation,remnants)
+                if remnants:
+                    operation["filled_remnants"]=[item["geometry"] for item in remnants]
                 operation.update(public_ids=deleted_areas,room_ids=sorted(removed_rooms),exit_ids=removed_exits,
                                  source_handles=sorted(selected_handles))
             else:

@@ -7,7 +7,7 @@ import GeometryReview from './GeometryReview.vue'
 import ChatPanel from './ChatPanel.vue'
 
 const props = defineProps({ boundary: Array })
-const emit = defineEmits(['draw', 'model'])
+const emit = defineEmits(['draw', 'model', 'mark'])
 const store = useWorkspace()
 const draft = ref(null)
 const verifyMessage = ref('')
@@ -77,14 +77,18 @@ defineExpose({ currentRules, refreshModel })
       <section v-if="store.scene?.floor?.public_areas?.length" class="inspector-section public-list-section"><h3>区域标记</h3><div class="public-area-row" v-for="area in store.scene.floor.public_areas" :key="area.id" :class="{ forbidden: area.kind === 'forbidden' }"><span>{{ area.name }}</span><strong>{{ areaM2(area.geometry).toFixed(2) }}㎡</strong><a-button type="text" size="small" :disabled="Boolean(store.activeJob || store.action)" @click="store.editDrawing({ action: 'erase', target_type: 'public', target_id: area.id })">抹除</a-button></div><p class="field-note">禁区禁止房间和通路穿越；其他功能区预留使用，内部设施需另行设计。</p></section>
       <section class="inspector-section task-section"><h3>最近任务</h3>
         <div v-if="store.activeJob" class="active-task"><LoadingOutlined v-if="store.activeJob.status !== 'unknown'" spin /><ClockCircleOutlined v-else /><strong>{{ store.activeJob.stage }}</strong><span>{{ store.activeJob.elapsed_seconds.toFixed(0) }}s / {{ store.activeJob.budget_seconds }}s</span></div>
-        <div v-for="job in store.jobs.slice(0, 3)" :key="job.id" class="task-row"><span class="task-state" :class="job.status"></span><div><strong>{{ job.mode === 'refine' ? '剩余空间优化' : '完整方案生成' }}</strong><small>{{ job.stage }}</small></div><span>{{ statusNames[job.status] }}</span></div>
+        <div v-for="job in store.jobs.slice(0, 3)" :key="job.id" class="task-row"><span class="task-state" :class="job.status"></span><div><strong>{{ job.mark_numbers?.length ? '标记区域优化' : job.mode === 'refine' ? '剩余空间优化' : '完整方案生成' }}</strong><small>{{ job.stage }}</small></div><span>{{ statusNames[job.status] }}</span></div>
         <div v-if="!store.jobs.length && store.layout" class="reference-task"><CheckCircleFilled /><div><strong>{{ store.layout.reference ? '实图验证方案已载入' : '完整方案已载入' }}</strong><small>独立几何校验已通过；导出时复核 DXF</small></div></div>
         <p v-if="!store.jobs.length && !store.layout" class="field-note">尚未生成布局</p>
         <div v-if="store.layout" class="validation-mini"><span>实际床位 <strong>{{ store.layout.metrics.beds }}</strong></span><span>尽端 <strong>{{ store.layout.validation.topology.dead_ends }}</strong></span><span>桥边 <strong>{{ store.layout.validation.topology.bridges }}</strong></span></div>
       </section>
     </div>
     <div v-else-if="store.activeTab === 'assistant'" class="assistant-surface">
-      <div class="assistant-quick-tools"><a-button size="small" :disabled="!store.selected?.geometry_confirmed" :loading="store.action === 'regions'" @click="store.inspectRegions">检查剩余空间</a-button><a-button size="small" :disabled="!store.layout" @click="verify">几何复核</a-button></div>
+      <div class="assistant-quick-tools">
+        <a-button size="small" :disabled="!store.selected?.geometry_confirmed" :loading="store.action === 'regions'" @click="store.inspectRegions">检查剩余空间</a-button>
+        <a-button size="small" :disabled="!store.layout || !!store.activeJob || !!store.action" @click="emit('mark')">标记浪费</a-button>
+        <a-button size="small" :disabled="!store.layout" @click="verify">几何复核</a-button>
+      </div>
       <p v-if="verifyMessage" class="assistant-verification" role="status">{{ verifyMessage }}</p>
       <ChatPanel ref="chat" @model="emit('model')" />
     </div>

@@ -1,11 +1,11 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { layoutApi } from '../api/layout'
-import { AimOutlined, BorderOuterOutlined, CheckOutlined, ClearOutlined, CloseOutlined, DragOutlined, EnvironmentOutlined, LayoutOutlined, MinusOutlined, PlusOutlined, ScissorOutlined, ShopOutlined, StopOutlined, UndoOutlined } from '@ant-design/icons-vue'
+import { AimOutlined, BorderOuterOutlined, CheckOutlined, ClearOutlined, CloseOutlined, DragOutlined, EnvironmentOutlined, LayoutOutlined, MinusOutlined, PlusOutlined, ScanOutlined, ScissorOutlined, ShopOutlined, StopOutlined, UndoOutlined } from '@ant-design/icons-vue'
 
 const props = defineProps({ scene: Object, result: Object, layers: Object, regions: Array, loading: Boolean, drawing: Boolean,
-  tool: { type: String, default: 'pan' }, editable: Boolean, busy: Boolean, canUndo: Boolean })
-const emit = defineEmits(['boundary', 'cancel-drawing', 'tool', 'edit', 'notice'])
+  tool: { type: String, default: 'pan' }, editable: Boolean, busy: Boolean, canUndo: Boolean, markId: String })
+const emit = defineEmits(['boundary', 'cancel-drawing', 'tool', 'edit', 'notice', 'mark'])
 const container = ref(null)
 const canvas = ref(null)
 const topbar = ref(null)
@@ -23,7 +23,8 @@ const areaTools = [
   { key: 'forbidden', label: '画禁区', name: '禁区', icon: StopOutlined, fill: '#E4636359' },
 ]
 const roomColors = { 1: '#D1E9F6', 2: '#CFE9D6', 3: '#E5D6F1' }
-const modeHint = computed(() => props.tool === 'erase' ? '点选或框选完整对象，标红后松开即抹除，可撤销'
+const modeHint = computed(() => props.tool === 'erase' ? '点选或框选对象，短门窗线可框线头，松开抹除标红部分'
+  : props.tool === 'waste' ? '框住觉得浪费的地方，可连续标记。点击编号查看空余面积'
   : props.tool === 'demolish' ? (pendingDemolition.value && !pendingDemolition.value.preview
     ? '正在识别墙线…' : '大致框住隔墙，自动识别框内墙线，跳过保护区域')
     : props.tool === 'exit' ? '点击已核实的安全出口净开口；点击已有标记可移除，操作可撤销'
@@ -109,11 +110,14 @@ function compile() {
   sourcePaths = []
   const byHandle = new Map()
   const grouped = new Map()
+  const guides = props.scene?.floor?.erasure_guides
   const visible = new Set(props.scene?.layers.filter((layer) => layer.visible).map((layer) => layer.name))
   for (const entity of props.scene?.entities || []) {
     if (!entity.points || !visible.has(entity.layer)) continue
     if (!byHandle.has(entity.source_handle)) byHandle.set(entity.source_handle, {
       entities: [], bounds: [Infinity, Infinity, -Infinity, -Infinity], path: new Path2D(),
+      tip: guides?.tips[entity.source_handle],
+      edit: { action: 'erase', target_type: 'source', target_id: entity.id },
     })
     const hit = byHandle.get(entity.source_handle)
     hit.entities.push(entity)
@@ -133,9 +137,19 @@ function compile() {
   }
   sourcePaths = [...grouped.values()]
   sourceHits = [...byHandle.values()]
+  for (const { id, geometry } of guides?.remnants || []) {
+    const points = geometry.coordinates[0]
+    const xs = points.map(([x]) => x), ys = points.map(([, y]) => y)
+    sourceHits.push({
+      path: pathFor(geometry), entities: [{ points, footprint: geometry }],
+      bounds: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)],
+      edit: { action: 'erase', target_type: 'remnant', target_id: id },
+    })
+  }
   shapes = {}
   for (const key of ['boundary', 'fixed', 'columns', 'public']) shapes[key] = pathFor(props.scene?.floor?.[key])
   shapes.corridor = pathFor(props.result?.layout.corridor)
+  shapes.marks = (props.result?.waste_marks || []).map(mark => ({ ...mark, path: pathFor(mark.geometry) }))
   shapes.publicAreas = (props.scene?.floor?.public_areas || []).map((area) => ({ ...area, path: pathFor(area.geometry) }))
   shapes.guides = wallGuides(props.scene?.floor)
   // public 包括禁区。分开绘制，保留遮罩下的原图和柱位。
@@ -209,16 +223,32 @@ function move(event) {
   if (props.drawing || drag || props.tool === 'erase') paint()
 }
 
+function pickMark([x, y]) {
+  const marks = [...(shapes.marks || [])].reverse()
+  const hit = marks.find(({ bounds: [a, , , d] }) => Math.hypot(x - a, y - d) * camera.value.scale <= 12)
+    || marks.find(({ bounds: [a, b, c, d] }) => x >= a && x <= c && y >= b && y <= d)
+  if (hit) emit('mark', { id: hit.id })
+}
+
 function up(event) {
   if (props.drawing && drag && Math.hypot(...local(event).map((n, i) => n - drag.pixel[i])) < 4) {
     const point = world(local(event))
     const previous = points.value.at(-1)
     if (!previous || Math.hypot(point[0] - previous[0], point[1] - previous[1]) > .01) points.value.push(point)
     paint()
+  } else if (drag && !props.drawing && props.tool === 'pan' && !drag.moved && !props.busy) {
+    pickMark(world(local(event)))
   } else if (drag && props.tool !== 'pan' && !props.busy) {
     const start = world(drag.pixel), end = world(local(event))
     const distance = Math.hypot(...local(event).map((n, i) => n - drag.pixel[i]))
-    if (props.tool === 'exit') {
+    if (props.tool === 'waste') {
+      if (distance < 5) pickMark(end)
+      else {
+        const bounds = dragBounds(start, end)
+        if (bounds[0] === bounds[2] || bounds[1] === bounds[3]) emit('notice', '请拖出矩形标记范围')
+        else if (props.result) emit('mark', { bounds })
+      }
+    } else if (props.tool === 'exit') {
       if (distance < 5) {
         const existing = shapes.exits?.find((marker) => Math.hypot(marker.point[0] - end[0], marker.point[1] - end[1]) <= 12 / camera.value.scale)
         const point = existing?.point || end
@@ -355,7 +385,7 @@ function eraseHit(point) {
         && point[0] >= x && point[0] <= xx && point[1] >= y && point[1] <= yy) inside = group
   }
   const target = nearest || inside
-  return target && { path: target.path, edit: { action: 'erase', target_type: 'source', target_id: target.entities[0].id } }
+  return target && { path: target.path, edit: target.edit }
 }
 
 function eraseAt(point) {
@@ -376,8 +406,8 @@ function highlightErase(stroke) {
   const x = Math.min(start[0], end[0]), y = Math.min(start[1], end[1])
   const xx = Math.max(start[0], end[0]), yy = Math.max(start[1], end[1])
   const within = ([a, b]) => a >= x - 1e-6 && a <= xx + 1e-6 && b >= y - 1e-6 && b <= yy + 1e-6
-  if (props.layers.source) for (const { bounds: [a, b, c, d], path } of sourceHits) {
-    if (within([a, b]) && within([c, d])) stroke(path, '#D52D38', 2.5)
+  if (props.layers.source) for (const { bounds: [a, b, c, d], path, tip } of sourceHits) {
+    if ((within([a, b]) && within([c, d])) || (tip && within(tip))) stroke(path, '#D52D38', 2.5)
   }
   for (const area of shapes.publicAreas || []) {
     if (polygonsOf(area.geometry).every(polygon => polygon[0].every(within))) stroke(area.path, '#D52D38', 2.5)
@@ -501,6 +531,25 @@ function render() {
     ctx.strokeStyle = '#326BE9'; ctx.lineWidth = 2 / scale; ctx.stroke()
     for (const point of points.value) { ctx.beginPath(); ctx.arc(...point, 3 / scale, 0, Math.PI * 2); ctx.fillStyle = '#326BE9'; ctx.fill() }
   }
+  for (const mark of shapes.marks || []) {
+    const selected = mark.id === props.markId
+    const [a, b, c, d] = mark.bounds
+    const color = selected ? '#6C37CB' : '#906BC6'
+    ctx.save()
+    fill(mark.path, selected ? '#9154EA70' : '#9868E83D')
+    stroke(mark.path, color, selected ? 1.4 : .8)
+    ctx.lineWidth = (selected ? 2 : 1.2) / scale
+    ctx.strokeStyle = color
+    ctx.setLineDash([5 / scale, 3 / scale])
+    ctx.strokeRect(a, b, c - a, d - b)
+    ctx.translate(a, d); ctx.scale(1 / scale, -1 / scale)
+    ctx.beginPath(); ctx.arc(0, 0, 10, 0, Math.PI * 2)
+    ctx.fillStyle = color; ctx.fill()
+    ctx.fillStyle = '#FFF'; ctx.font = 'bold 11px sans-serif'
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
+    ctx.fillText(String(mark.number), 0, .5, 17)
+    ctx.restore()
+  }
   if (props.tool === 'erase' && !props.drawing) highlightErase(stroke)
   if (drag && pointer.value && !props.drawing && !['pan', 'exit'].includes(props.tool)) {
     const [x, y, xx, yy] = dragBounds(world(drag.pixel), pointer.value)
@@ -508,6 +557,7 @@ function render() {
     const red = ['erase', 'demolish', 'forbidden'].includes(props.tool)
     ctx.fillStyle = red ? '#DD655933' : props.tool === 'lobby' || props.tool === 'reception' ? '#CDBA9244' : '#8EABD844'
     ctx.strokeStyle = red ? '#CC6A60' : '#6D92CE'; ctx.lineWidth = 1.4 / scale
+    if (props.tool === 'waste') { ctx.strokeStyle = '#6C37CB'; ctx.fillStyle = '#9154EA25' }
     ctx.save()
     if (props.tool === 'forbidden') {
       ctx.clip(shapes.unmarked, 'evenodd')
@@ -524,8 +574,9 @@ watch(() => [props.scene, props.result], async ([scene], [previous]) => {
   if (scene?.project_id !== previous?.project_id || JSON.stringify(scene?.bounds) !== JSON.stringify(previous?.bounds)) fit()
 })
 watch(() => [props.layers, props.regions], paint, { deep: true })
+watch(() => props.markId, paint)
 watch(() => props.drawing, () => { points.value = []; paint() })
-watch([() => props.scene?.project_id, () => props.scene?.revision_id, () => props.tool], () => {
+watch([() => props.scene?.project_id, () => props.scene?.revision_id, () => props.result?.result_id, () => props.tool], () => {
   drag = null
   pointer.value = null
   cancelDemolition()
@@ -556,11 +607,14 @@ defineExpose({ fit, zoom })
     <div class="cad-topbar" ref="topbar">
     <div class="canvas-edit-tools" role="toolbar" aria-label="基础绘图工具">
       <a-button size="small" :type="tool === 'pan' && !drawing ? 'primary' : 'text'" @click="emit('tool', 'pan')" title="拖动平移"><DragOutlined /><span>平移</span></a-button>
-      <a-button size="small" :type="tool === 'erase' ? 'primary' : 'text'" :disabled="!editable || busy" @click="emit('tool', 'erase')" title="点击或框选完整对象，房间按整间抹除"><ClearOutlined /><span>抹除</span></a-button>
+      <a-button size="small" :type="tool === 'waste' ? 'primary' : 'text'" :disabled="!result || !editable || busy" @click="emit('tool', 'waste')" :title="result ? '框选本方案中想进一步利用的空间' : '排房后可标记浪费的空间'"><ScanOutlined /><span>标记浪费</span></a-button>
+      <a-button size="small" :type="tool === 'erase' ? 'primary' : 'text'" :disabled="!editable || busy" @click="emit('tool', 'erase')" title="点选或框选完整对象，可清理门窗残线，房间按整间抹除"><ClearOutlined /><span>抹除</span></a-button>
       <a-button v-for="item in areaTools" :key="item.key" size="small" :type="tool === item.key ? 'primary' : 'text'" :disabled="!editable || busy" @click="emit('tool', item.key)"><component :is="item.icon" /><span>{{ item.label }}</span></a-button>
       <a-button size="small" :type="tool === 'demolish' ? 'primary' : 'text'" :disabled="!editable || busy" @click="emit('tool', 'demolish')"><ScissorOutlined /><span>拆隔墙</span></a-button>
       <a-button size="small" :type="tool === 'exit' ? 'primary' : 'text'" :disabled="!editable || busy" @click="emit('tool', 'exit')" title="点击实际安全出口净开口，需人工确认"><EnvironmentOutlined /><span>标出口</span></a-button>
-      <span class="tool-divider"></span><a-button size="small" type="text" :disabled="!canUndo || busy" @click="emit('edit', { action: 'undo' })" aria-label="撤销编辑"><UndoOutlined /></a-button>
+      <span class="tool-divider"></span>
+      <a-button v-if="tool === 'waste'" size="small" type="text" :disabled="!markId || busy" @click="emit('mark', { remove: markId })" title="移除选中的浪费标记" aria-label="移除选中的浪费标记"><CloseOutlined /></a-button>
+      <a-button v-else size="small" type="text" :disabled="!canUndo || busy" @click="emit('edit', { action: 'undo' })" aria-label="撤销编辑"><UndoOutlined /></a-button>
     </div>
     <div class="canvas-tools">
       <a-button size="small" @click="fit" aria-label="适应画布"><AimOutlined />适应画布</a-button>

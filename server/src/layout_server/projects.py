@@ -13,6 +13,8 @@ from layout_core.model import Floor, Layout, Room, Rules, parts
 from layout_core.validation import metrics, validate
 from layout_core.symbols import display_symbol
 from .drawing import analyze, display_floor, entity_obstacle
+from .source_edit import erasure_guides
+from .waste_marks import load_marks
 from .storage import atomic_json, new_id, read_json, valid_id
 
 
@@ -166,10 +168,11 @@ class ProjectService:
         project=self.repo.project(project_id)
         revision=revision_id or project["revision_id"]
         value=read_json(self.repo.scene_path(project_id,revision))
-        if value.get("floor") is not None and "exit_markers" not in value["floor"]:
-            value["floor"]["exit_markers"]=Floor.read(self.repo.floor_path(project_id,revision)).exit_markers
-        if value.get("floor") is not None and "available_m2" not in value["floor"]:
-            value["floor"]["available_m2"]=Floor.read(self.repo.floor_path(project_id,revision)).available.area
+        if value.get("floor") is not None:
+            floor=Floor.read(self.repo.floor_path(project_id,revision))
+            value["floor"].setdefault("exit_markers",floor.exit_markers)
+            value["floor"].setdefault("available_m2",floor.available.area)
+            value["floor"]["erasure_guides"]=erasure_guides(floor,value["entities"])
         return value
 
     def review(self, project_id, request):
@@ -264,6 +267,7 @@ class ProjectService:
             parsed=Room.from_dict(room)
             rooms.append(dict(room,bed_symbols=[display_symbol(bed,parsed.net) for bed in parsed.beds]))
         return dict(project_id=project_id,revision_id=report["revision_id"],result_id=ident,
+                    waste_marks=load_marks(self.repo,project_id,ident),
                     reference=report.get("reference",False),metrics=report["metrics"],
                     validation=report["validation"],layout=dict(rooms=rooms,
                         corridor=report["layout"]["corridor"],centerlines=report["layout"]["centerlines"]),

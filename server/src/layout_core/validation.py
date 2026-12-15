@@ -237,11 +237,12 @@ def validate(floor, layout):
 def metrics(floor, layout):
     boundary = floor.boundary
     fixed = floor.obstacles.intersection(boundary)
-    reserved = floor.public.intersection(boundary).difference(fixed)
+    # 贴边结构裁剪后可能混入零面积线段。先对原占用面求差，避免空公区与混合几何求差失败。
+    reserved = floor.public.difference(floor.obstacles).intersection(boundary)
     forbidden = unary_union([shape(a["geometry"]) for a in floor.provenance.get("public_areas",[])
                              if a["kind"]=="forbidden"]).intersection(reserved)
     public = reserved.difference(forbidden)
-    available = boundary.difference(fixed.union(reserved))
+    available = floor.available
     net = unary_union([v.net for v in layout.rooms]).intersection(available)
     doors = unary_union([v.door for v in layout.rooms]).intersection(available).difference(net)
     walls = unary_union([v.envelope for v in layout.rooms]).intersection(available).difference(net.union(doors))

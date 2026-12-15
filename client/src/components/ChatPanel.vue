@@ -78,16 +78,27 @@ function schedule() {
   }, 700)
 }
 
-async function send(text) {
+const canOptimize = computed(() => store.canGenerate && !active.value && !sending.value && !loading.value)
+const canAnalyze = computed(() => canOptimize.value && model.value?.configured)
+const markJob = computed(() => store.jobs.find(job => job.mark_numbers?.length && (
+  job.result_id === store.layout?.result_id || (job.baseline_result_id === store.layout?.result_id &&
+  (job.retained_previous || !job.result_id)))))
+const allMarksDraft = computed(() => store.marks.length && /^(?:请|帮我|请帮我)?(?:整体分析|分析全部标记|综合分析|分析所有标记)/.test(draft.value.trim()))
+
+async function send(text, attachMark = typeof text !== 'string', retry = null) {
   const content = typeof text === 'string' ? text : draft.value.trim()
   if (!content || active.value || sending.value || !store.selectedId) return
   sending.value = true; failure.value = ''
   const id = store.selectedId
+  const mark = retry ? { ...retry.waste_mark } : (attachMark === 'all'
+    ? { scope: 'all', result_id: store.layout.result_id }
+    : attachMark && store.selectedMark ? { mark_id: store.selectedMark.id, result_id: store.layout.result_id } : undefined)
   try {
-    const run = await layoutApi.chatSend(id, content, model.value?.default_mode ? mode.value : undefined)
+    const run = await layoutApi.chatSend(id, content, retry?.mode || (model.value?.default_mode ? mode.value : undefined), mark)
     if (id !== store.selectedId) return
-    messages.value.push({ id: run.id + '-user', role: 'user', content })
-    active.value = run; draft.value = ''; refreshedEvents = 0
+    messages.value.push({ id: run.id + '-user', role: 'user', content: run.message || content })
+    active.value = run; refreshedEvents = 0
+    if (typeof text !== 'string') draft.value = ''
     schedule(); await scrollToEnd()
   } catch (error) { failure.value = error.message }
   finally { sending.value = false }
@@ -133,16 +144,51 @@ onBeforeUnmount(() => { clearTimeout(timer); sequence++ })
         <div class="chat-message-content markdown" v-else-if="item.content" v-html="render(item.content)"></div>
         <div v-if="item.events?.some((e) => e.type === 'tool')" class="chat-tool-events"><div v-for="(event, index) in item.events.filter((e) => e.type === 'tool')" :key="index" :class="event.status"><LoadingOutlined v-if="event.status === 'running'" spin /><CloseOutlined v-else-if="event.status === 'failed'" /><CheckOutlined v-else /><span>{{ toolNames[event.name] || event.name }}{{ event.status === 'failed' ? ' · 未完成' : '' }}</span></div></div>
         <div v-if="item.status === 'running'" class="chat-working"><LoadingOutlined spin />{{ item.events?.at(-1)?.name === 'measure_reference_layout' ? '正在本地试排，预算 75 秒…' : item.events?.at(-1)?.label || '正在回复…' }}</div>
-        <p v-if="item.error" class="chat-message-error">{{ item.error }}</p>
+        <p v-if="item.error" class="chat-message-error">{{ item.error }}
+          <a-button v-if="item.retry && item.retry.waste_mark.result_id === store.layout?.result_id && store.marks.some(m => item.retry.waste_mark.scope === 'all' || m.id === item.retry.waste_mark.mark_id)"
+            size="small" type="link" :disabled="!canAnalyze" @click="send(item.retry.text, false, item.retry)">重试分析</a-button>
+        </p>
         <div v-if="relatedJob(item)" class="chat-job-status"><span>排房任务 · {{ jobLabels[relatedJob(item).status] }}</span><strong v-if="relatedJob(item).metrics">{{ relatedJob(item).metrics.beds }} 床</strong><small>{{ relatedJob(item).stage }}</small><a-button v-if="relatedJob(item).id === store.activeJob?.id" size="small" @click="store.cancelJob">取消排房</a-button></div>
       </article>
       <div v-if="failure" class="chat-failure" role="alert">{{ failure }}<button @click="load">刷新会话</button></div>
     </div>
     <div class="chat-composer">
+      <section v-if="store.marks.length" class="waste-picker attached" aria-label="当前方案的浪费标记">
+        <div class="waste-row">
+          <select v-model="store.markId" aria-label="选择浪费标记">
+            <option value="">已标记 {{ store.marks.length }} 处 · 不附带标记</option>
+            <option v-for="m in store.marks" :key="m.id" :value="m.id">标记 {{ m.number }} · {{ m.location }}</option>
+          </select>
+          <button v-if="store.selectedMark" type="button" class="waste-remove" :disabled="!canOptimize" @click="store.editMark({ action: 'remove', mark_id: store.markId })">移除标记</button>
+        </div>
+        <div v-if="store.selectedMark" class="waste-row">
+          <div aria-live="polite">
+            <strong>空余 {{ store.selectedMark.unused_m2.toFixed(2) }} ㎡</strong>
+            <span v-if="store.selectedMark.unused_m2 > 0">最大连片 {{ store.selectedMark.largest_m2.toFixed(2) }} ㎡</span>
+            <span v-else>框内已占用，可分析布局</span>
+          </div>
+          <span>共 {{ store.marks.length }} 处</span>
+        </div>
+        <div v-if="store.selectedMark" class="waste-row">
+          <a-button size="small" :disabled="!canAnalyze" @click="send('这里感觉有些浪费，请结合框内空余、相邻房间和走廊分析如何优化，只给建议。', true)">分析此处</a-button>
+          <a-button size="small" type="primary" :disabled="!canOptimize" @click="store.generate('refine', null, 'single')">优化此处</a-button>
+        </div>
+        <div class="waste-row waste-all">
+          <a-button size="small" :disabled="!canAnalyze" @click="send('整体分析全部浪费标记，逐处说明空间利用建议、可联动的房间和优化优先级，只给建议。', 'all')">分析全部标记</a-button>
+          <a-button size="small" type="primary" :disabled="!canOptimize" @click="store.generate('refine', null, 'all')">优化全部标记</a-button>
+        </div>
+        <div v-if="markJob" class="mark-outcome" role="status">
+          <strong>{{ markJob.stage }}</strong>
+          <span v-if="markJob.marked_changes?.length">{{ markJob.marked_changes.map(c => '标记 ' + c.number + ' +' + c.gain).join('  ·  ') }}</span>
+          <button v-if="markJob.result_id === store.layout?.result_id && store.selected.can_undo" class="waste-remove" :disabled="!canOptimize" @click="store.editDrawing({action: 'undo'})">恢复至 {{ markJob.baseline_beds }} 床</button>
+        </div>
+      </section>
       <p v-if="!model?.configured" class="field-note">先配置模型后开始对话。<button @click="emit('model')">打开模型配置</button></p>
-      <a-textarea v-model:value="draft" placeholder="说说你想怎样调整布局…" :auto-size="{ minRows: 3, maxRows: 6 }" :maxlength="12000" :disabled="!model?.configured || !store.selectedId || loading" @keydown="keyDown" />
+      <a-textarea v-model:value="draft" :placeholder="store.selectedMark ? '想了解标记范围里的哪些问题？' : '说说你想怎样调整布局…'" :auto-size="{ minRows: 3, maxRows: 6 }" :maxlength="12000" :disabled="!model?.configured || !store.selectedId || loading" @keydown="keyDown" />
       <div class="chat-composer-actions">
-        <span>Enter 发送 · Shift+Enter 换行</span>
+        <span v-if="allMarksDraft">全部 {{ store.marks.length }} 处标记 · 仅分析</span>
+        <span v-else-if="store.selectedMark">标记 {{ store.selectedMark.number }} · 说“帮我加床”执行重排</span>
+        <span v-else>Enter 发送 · Shift+Enter 换行</span>
         <a-button v-if="active" size="small" @click="cancel"><StopOutlined />停止</a-button>
         <a-button v-else type="primary" size="small" aria-label="发送对话" :loading="sending" :disabled="!draft.trim() || !model?.configured" @click="send()"><ArrowUpOutlined /></a-button>
       </div>

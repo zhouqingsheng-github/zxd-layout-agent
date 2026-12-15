@@ -35,6 +35,20 @@ const statistics = computed(() => [
 async function generate() { await store.generate('solve', inspector.value?.currentRules()) }
 async function exportDxf() { const result = await store.exportDxf(); if (result?.saved) message.success('DXF 布局副本已导出') }
 function boundaryDrawn(points) { boundary.value = points; drawing.value = false; inspectorOpen.value = true }
+function startMarking() {
+  if (!store.layout) return
+  drawing.value = false
+  inspectorOpen.value = false
+  tool.value = 'waste'
+}
+async function selectMark({ id, bounds, remove }) {
+  if (remove) return store.editMark({ action: 'remove', mark_id: remove })
+  if (bounds && !await store.editMark({ action: 'add', bounds })) return
+  if (id) store.markId = id
+  store.activeTab = 'assistant'
+  inspectorOpen.value = true
+}
+watch(() => store.layout?.result_id, () => { if (tool.value === 'waste') tool.value = 'pan' })
 async function editDrawing(data) {
   const before = store.scene?.floor?.available_m2
   const project = await store.editDrawing(data)
@@ -82,13 +96,13 @@ onBeforeUnmount(store.dispose)
             <div class="statistic" v-for="stat in statistics" :key="stat.key"><span class="statistic-label">{{ stat.label }}</span><div><strong>{{ stat.value }}</strong><span class="statistic-unit">{{ stat.unit }}</span></div></div>
             <span class="reference-caption" v-if="store.layout?.reference">实图验证参考</span>
           </div>
-          <CadCanvas ref="canvas" :scene="store.scene" :result="store.layout" :layers="store.layers" :regions="store.regions" :loading="store.loading" :drawing="drawing" :tool="tool" :editable="store.selected?.status === 'ready' && store.scene?.revision_id === store.selected?.revision_id" :busy="Boolean(store.activeJob || store.action || store.loading)" :can-undo="store.selected?.can_undo" @tool="tool = $event; drawing = false" @edit="editDrawing" @notice="message.info($event)" @boundary="boundaryDrawn" @cancel-drawing="drawing = false; tool = 'pan'" />
+          <CadCanvas ref="canvas" :scene="store.scene" :result="store.layout" :layers="store.layers" :regions="store.regions" :loading="store.loading" :drawing="drawing" :tool="tool" :editable="store.selected?.status === 'ready' && store.scene?.revision_id === store.selected?.revision_id" :busy="Boolean(store.activeJob || store.action || store.loading)" :can-undo="store.selected?.can_undo" :mark-id="store.markId" @mark="selectMark" @tool="tool = $event; drawing = false" @edit="editDrawing" @notice="message.info($event)" @boundary="boundaryDrawn" @cancel-drawing="drawing = false; tool = 'pan'" />
           <footer class="drawing-status" aria-live="polite">
             <span v-if="store.layout?.validation.passed" class="geometry-pass"><CheckCircleFilled />几何校验通过</span><span v-else>{{ store.selected?.status === 'needs_review' ? '图纸条件待确认' : store.activeJob?.stage || '等待生成布局' }}</span>
             <span class="status-dot">·</span><span class="fire-pending">消防条件待补充</span><span class="source-readonly">源图只读</span>
           </footer>
         </section>
-        <LayoutInspector ref="inspector" :class="{ 'mobile-open': inspectorOpen }" :boundary="boundary" @draw="drawing = true; tool = 'pan'; inspectorOpen = false" @model="modelOpen = true" />
+        <LayoutInspector ref="inspector" :class="{ 'mobile-open': inspectorOpen }" :boundary="boundary" @mark="startMarking" @draw="drawing = true; tool = 'pan'; inspectorOpen = false" @model="modelOpen = true" />
       </main>
       <ConnectionDialog v-model:open="connectionOpen" />
       <ModelDialog v-model:open="modelOpen" @saved="modelSaved" />

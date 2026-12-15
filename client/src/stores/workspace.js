@@ -1,4 +1,4 @@
-import { computed, ref, shallowRef } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { layoutApi } from '../api/layout'
 
@@ -7,6 +7,10 @@ export const useWorkspace = defineStore('workspace', () => {
   const selectedId = ref(null)
   const scene = shallowRef(null)
   const layout = shallowRef(null)
+  const markId = ref('')
+  const marks = computed(() => layout.value?.waste_marks || [])
+  const selectedMark = computed(() => marks.value.find(m => m.id === markId.value))
+  watch(() => layout.value?.result_id, () => { markId.value = '' }, { flush: 'sync' })
   const jobs = ref([])
   const regions = shallowRef([])
   const capabilities = ref(null)
@@ -38,12 +42,14 @@ export const useWorkspace = defineStore('workspace', () => {
     const project = await layoutApi.project(id)
     if (currentSequence !== sequence) return
     updateProject(project)
-    const [taskList, result] = await Promise.all([
+    const [taskList, result, remaining] = await Promise.all([
       layoutApi.jobs(id), project.has_layout ? layoutApi.layout(id) : Promise.resolve(null),
+      layers.value.remaining && project.geometry_confirmed ? layoutApi.regions(id) : [],
     ])
     if (currentSequence !== sequence) return
     jobs.value = taskList
     layout.value = result
+    regions.value = remaining
   }
 
   function schedule() {
@@ -159,12 +165,15 @@ export const useWorkspace = defineStore('workspace', () => {
     }
   }
 
-  async function generate(mode, rules) {
+  async function generate(mode, rules, markScope) {
     return perform('generate', async () => {
       if (rules) await saveRules(rules)
       const job = await layoutApi.submit(selectedId.value, {
         revision_id: selected.value.revision_id, mode, seconds: budget.value, use_best: mode === 'refine', seed: 0,
+        waste_mark: markScope ? { scope: markScope, result_id: layout.value.result_id,
+          mark_id: markScope === 'single' ? selectedMark.value.id : undefined } : undefined,
       })
+      if (job.project_id !== selectedId.value) return
       jobs.value.unshift(job)
       updateProject({ ...selected.value, active_job_id: job.id })
       schedule()
@@ -198,6 +207,18 @@ export const useWorkspace = defineStore('workspace', () => {
     })
   }
 
+  async function editMark(data) {
+    const result = layout.value?.result_id, id = selectedId.value
+    if (!result) return
+    return perform('mark', async () => {
+      const updated = await layoutApi.editWasteMarks(id, result, data)
+      if (id !== selectedId.value || result !== layout.value?.result_id) return
+      layout.value = { ...layout.value, waste_marks: updated }
+      markId.value = data.action === 'add' ? updated.at(-1).id : ''
+      return true
+    })
+  }
+
   async function editDrawing(data) {
     return perform('edit', async () => {
       const id = selectedId.value
@@ -221,6 +242,7 @@ export const useWorkspace = defineStore('workspace', () => {
   function dispose() { clearTimeout(timer); sequence++ }
 
   return { projects, selectedId, selected, scene, layout, jobs, regions, activeJob,
+    marks, markId, selectedMark, editMark,
     capabilities, connection, connected, loading, action, error, activeTab, layers,
     budget, canGenerate, initialize, select, importDxf, removeProject, confirm, generate, cancelJob,
     exportDxf, inspectRegions, editDrawing, refreshFromServer, setError, dispose }

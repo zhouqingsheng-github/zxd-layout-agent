@@ -52,6 +52,14 @@ class RulesUpdateDTO(BaseModel):
     rules: RulesDTO
 
 
+class MarkSelectionDTO(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    result_id: str
+    scope: Literal["single", "all", "subset"] = "single"
+    mark_id: str | None = None
+    numbers: list[int] = Field(default_factory=list)
+
+
 class JobDTO(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     revision_id: str
@@ -59,6 +67,7 @@ class JobDTO(BaseModel):
     seconds: float = Field(default=120, ge=20, le=600)
     seed: int = Field(default=0, ge=0, le=2147483647)
     use_best: bool = True
+    waste_mark: MarkSelectionDTO | None = None
 
 
 class DemolitionPreviewDTO(BaseModel):
@@ -83,7 +92,7 @@ class DrawingEditDTO(BaseModel):
     confirm_actual_exit: Literal[True] | None = None
     point: PointDTO | None = None
     polygon: list[PointDTO] | None = Field(default=None, min_length=3, max_length=5000)
-    target_type: Literal["public", "room", "source"] | None = None
+    target_type: Literal["public", "room", "source", "remnant"] | None = None
     target_id: str | None = Field(default=None, max_length=120)
     include_source: bool = True
     include_rooms: bool = True
@@ -121,11 +130,19 @@ class ModelSettingsVO(BaseModel):
     source: str
 
 
+class WasteMarkDTO(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    action: Literal["add", "remove"]
+    bounds: tuple[float, float, float, float] | None = None
+    mark_id: str | None = None
+
+
 class ChatMessageDTO(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: str = Field(min_length=1,max_length=12000)
     mode: ChatMode | None = None
     reference_check: bool = False
+    waste_mark: MarkSelectionDTO | None = None
 
 
 class ChatRunVO(BaseModel):
@@ -207,6 +224,11 @@ class JobVO(BaseModel):
     metrics: MetricsVO | None = None
     validation: dict | None = None
     result_id: str | None = None
+    mark_numbers: list[int] = Field(default_factory=list)
+    marked_changes: list[dict] = Field(default_factory=list)
+    baseline_result_id: str | None = None
+    baseline_beds: int | None = None
+    retained_previous: bool = False
 
 
 class SceneVO(BaseModel):
@@ -229,6 +251,7 @@ class LayoutVO(BaseModel):
     metrics: MetricsVO
     validation: dict
     layout: dict
+    waste_marks: list[dict] = Field(default_factory=list)
     seconds: float
     budget_seconds: float
     case_digest: str

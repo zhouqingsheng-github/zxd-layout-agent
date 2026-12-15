@@ -38,7 +38,7 @@ _EXECUTE = re.compile(
 )
 
 
-def route_message(config, text, mode=None, previous_mode=None):
+def route_message(config, text, mode=None, previous_mode=None, *, all_marks=False):
     """手选优先。简单查数、查进度和直接下达常规任务不必额外请求分类模型。"""
     text = re.sub(r"\s+", "", text)
     follow_up = previous_mode == "deep" and re.match(
@@ -46,7 +46,7 @@ def route_message(config, text, mode=None, previous_mode=None):
     )
     strategy = bool(follow_up or (_STRATEGY.search(text) and not _STATUS.search(text)))
     mode = mode or config["default_mode"]
-    deep = mode == "deep" or (mode == "auto" and strategy)
+    deep = mode == "deep" or (mode == "auto" and (strategy or all_marks))
     if deep and not config["deep_model"]:
         raise ValueError("请先在模型配置中设置深度模型，或选择普通模式")
     selected = dict(config)
