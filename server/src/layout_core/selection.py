@@ -1,4 +1,4 @@
-"""全局房间互斥选择：床位严格优先，其次提高净空间利用。"""
+"""通过尺寸筛选后先保床位，再减少狭长房和过长的门前空段。"""
 
 from bisect import bisect_right
 from collections import defaultdict
@@ -11,7 +11,7 @@ from shapely import STRtree
 
 
 def score(rooms):
-    return sum(r.count for r in rooms), sum(r.net.area for r in rooms)
+    return sum(r.count for r in rooms), -sum(r.shape_cost for r in rooms), sum(r.net.area for r in rooms)
 
 
 def allocation_bounds(room, partition):
@@ -30,6 +30,7 @@ def greedy(rooms, rules):
     area = (bounds[:, 2]-bounds[:, 0])*(bounds[:, 3]-bounds[:, 1])
     tree = STRtree([r.envelope for r in rooms])
     orders = [sorted(range(len(rooms)), key=lambda i: (-rooms[i].count/area[i], -rooms[i].count, i)),
+              sorted(range(len(rooms)), key=lambda i: (rooms[i].shape_cost, -rooms[i].count/area[i], i)),
               sorted(range(len(rooms)), key=lambda i: (rooms[i].front, round(bounds[i, 1], 4), bounds[i, 0], -rooms[i].count/area[i])),
               sorted(range(len(rooms)), key=lambda i: (rooms[i].front, round(bounds[i, 0], 4), bounds[i, 1], -rooms[i].count/area[i]))]
     best = []
@@ -81,10 +82,11 @@ def greedy(rooms, rules):
                                   and bounds[i, other+2]-bounds[i, other] <= limit]
                     candidates.sort(key=lambda i: (bounds[i, axis+2], bounds[i, axis], i))
                     ends = [bounds[i, axis+2] for i in candidates]
-                    dp, parents, picked = [(0, 0, 0)], [], []
+                    dp, parents, picked = [(0, 0, 0, 0)], [], []
                     for k, i in enumerate(candidates):
                         p = bisect_right(ends, bounds[i, axis]+1e-6, 0, k)
-                        value = (dp[p][0]+rooms[i].count, dp[p][1]-area[i], dp[p][2]+rooms[i].net.area)
+                        value = (dp[p][0]+rooms[i].count, dp[p][1]-rooms[i].shape_cost,
+                                 dp[p][2]-area[i], dp[p][3]+rooms[i].net.area)
                         take = value > dp[-1]
                         dp.append(value if take else dp[-1])
                         parents.append(p)
@@ -163,7 +165,7 @@ def select(rooms, floor, deadline, seed=0, incumbent=None):
     initial, info = greedy(rooms, floor.rules) if incumbent is None else (incumbent, {})
     if incumbent is not None and rooms and time.monotonic() < deadline-.1:
         # 已有房间只是保底解。先快速利用新候选，防止后续互斥建模到期时
-        # 把能够立即找到的可行增床一起丢弃；仍按床位优先、净面积次优择解。
+        # 把能够立即找到的可行增床一起丢弃。
         alternative, info = greedy(rooms, floor.rules)
         incumbent_score = score([rooms[i] for i in incumbent])
         if score([rooms[i] for i in alternative]) > incumbent_score:
@@ -180,8 +182,10 @@ def select(rooms, floor, deadline, seed=0, incumbent=None):
     model.setIntParam("parallel/maxnthreads", 1)
     model.setIntParam("presolving/maxrounds", 2)
     model.setIntParam("randomization/randomseedshift", seed)
-    unit = floor.available.area+1
-    variables = [model.addVar(vtype="B", obj=r.count*unit+r.net.area, name=f"r{i}")
+    # 所选净面积之和不超过全层面积，故一床的权重始终高于全部形状扣分及面积奖励。
+    area = floor.available.area
+    unit = 1 + area * max(r.shape_cost / r.net.area for r in rooms)
+    variables = [model.addVar(vtype="B", obj=r.count*unit-r.shape_cost+.001*r.net.area/(area+1), name=f"r{i}")
                  for i, r in enumerate(rooms)]
     for clique in cliques:
         model.addCons(quicksum(variables[i] for i in sorted(clique)) <= 1)

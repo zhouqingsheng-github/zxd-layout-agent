@@ -17,8 +17,6 @@ const connectionOpen = ref(false)
 const modelOpen = ref(false)
 const sidebarOpen = ref(false)
 const inspectorOpen = ref(false)
-const drawing = ref(false)
-const boundary = ref(null)
 const tool = ref('pan')
 const connectionLabel = computed(() => {
   if (!store.connected) return '服务未连接'
@@ -34,12 +32,19 @@ const statistics = computed(() => [
 ])
 async function generate() { await store.generate('solve', inspector.value?.currentRules()) }
 async function exportDxf() { const result = await store.exportDxf(); if (result?.saved) message.success('DXF 布局副本已导出') }
-function boundaryDrawn(points) { boundary.value = points; drawing.value = false; inspectorOpen.value = true }
 function startMarking() {
   if (!store.layout) return
-  drawing.value = false
   inspectorOpen.value = false
   tool.value = 'waste'
+}
+function changeView(command) {
+  if (command.project_id !== store.selectedId || command.revision_id !== store.scene?.revision_id) return
+  inspectorOpen.value = false
+  const { action, layer, visible } = command.view
+  if (action === 'layer' && Object.hasOwn(store.layers, layer)) {
+    if (layer === 'remaining' && visible && !store.layers.remaining) return store.inspectRegions()
+    store.layers[layer] = visible
+  } else canvas.value?.showView(command.view)
 }
 async function selectMark({ id, bounds, remove }) {
   if (remove) return store.editMark({ action: 'remove', mark_id: remove })
@@ -67,7 +72,7 @@ async function modelSaved() {
   try { await inspector.value?.refreshModel(); store.capabilities = await layoutApi.capabilities() }
   catch (error) { store.setError(error) }
 }
-watch(() => store.selectedId, () => { drawing.value = false; boundary.value = null; tool.value = 'pan' })
+watch(() => store.selectedId, () => { tool.value = 'pan' })
 onMounted(store.initialize)
 onBeforeUnmount(store.dispose)
 </script>
@@ -90,19 +95,19 @@ onBeforeUnmount(store.dispose)
       <div class="error-banner" v-if="store.error" role="alert"><span>{{ store.error }}</span><a-button type="text" size="small" aria-label="关闭错误提示" @click="store.error = ''"><CloseOutlined /></a-button></div>
       <main class="workspace-main">
         <div class="mobile-panel-shade" v-if="sidebarOpen || inspectorOpen" @click="sidebarOpen = false; inspectorOpen = false"></div>
-        <ProjectSidebar :class="{ 'mobile-open': sidebarOpen }" @connection="connectionOpen = true" @model="modelOpen = true" @selected="sidebarOpen = false; drawing = false; boundary = null; tool = 'pan'" />
+        <ProjectSidebar :class="{ 'mobile-open': sidebarOpen }" @connection="connectionOpen = true" @model="modelOpen = true" @selected="sidebarOpen = false; tool = 'pan'" />
         <section class="drawing-workspace" aria-label="布局与统计">
           <div class="statistics-toolbar">
             <div class="statistic" v-for="stat in statistics" :key="stat.key"><span class="statistic-label">{{ stat.label }}</span><div><strong>{{ stat.value }}</strong><span class="statistic-unit">{{ stat.unit }}</span></div></div>
             <span class="reference-caption" v-if="store.layout?.reference">实图验证参考</span>
           </div>
-          <CadCanvas ref="canvas" :scene="store.scene" :result="store.layout" :layers="store.layers" :regions="store.regions" :loading="store.loading" :drawing="drawing" :tool="tool" :editable="store.selected?.status === 'ready' && store.scene?.revision_id === store.selected?.revision_id" :busy="Boolean(store.activeJob || store.action || store.loading)" :can-undo="store.selected?.can_undo" :mark-id="store.markId" @mark="selectMark" @tool="tool = $event; drawing = false" @edit="editDrawing" @notice="message.info($event)" @boundary="boundaryDrawn" @cancel-drawing="drawing = false; tool = 'pan'" />
+          <CadCanvas ref="canvas" :scene="store.scene" :result="store.layout" :layers="store.layers" :regions="store.regions" :loading="store.loading" :tool="tool" :editable="store.selected?.status === 'ready' && store.scene?.revision_id === store.selected?.revision_id" :busy="Boolean(store.activeJob || store.action || store.loading)" :can-undo="store.selected?.can_undo" :mark-id="store.markId" @mark="selectMark" @tool="tool = $event" @edit="editDrawing" @notice="message.info($event)" @hide-regions="store.layers.remaining = false" />
           <footer class="drawing-status" aria-live="polite">
-            <span v-if="store.layout?.validation.passed" class="geometry-pass"><CheckCircleFilled />几何校验通过</span><span v-else>{{ store.selected?.status === 'needs_review' ? '图纸条件待确认' : store.activeJob?.stage || '等待生成布局' }}</span>
+            <span v-if="store.layout?.validation.passed" class="geometry-pass"><CheckCircleFilled />几何校验通过</span><span v-else>{{ store.selected?.status === 'needs_review' ? '未识别到唯一楼层' : store.activeJob?.stage || '等待生成布局' }}</span>
             <span class="status-dot">·</span><span class="fire-pending">消防条件待补充</span><span class="source-readonly">源图只读</span>
           </footer>
         </section>
-        <LayoutInspector ref="inspector" :class="{ 'mobile-open': inspectorOpen }" :boundary="boundary" @mark="startMarking" @draw="drawing = true; tool = 'pan'; inspectorOpen = false" @model="modelOpen = true" />
+        <LayoutInspector ref="inspector" :class="{ 'mobile-open': inspectorOpen }" @mark="startMarking" @model="modelOpen = true" @view="changeView" />
       </main>
       <ConnectionDialog v-model:open="connectionOpen" />
       <ModelDialog v-model:open="modelOpen" @saved="modelSaved" />

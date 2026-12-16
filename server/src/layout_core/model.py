@@ -8,7 +8,9 @@ import math
 from pathlib import Path
 import re
 
-from shapely.geometry import Polygon, mapping, shape
+from shapely.geometry import box, mapping, shape
+
+from .room_shape import preference_cost
 
 
 def parts(geometry):
@@ -133,6 +135,42 @@ class Floor:
         return cls.from_dict(json.loads(Path(path).read_text()))
 
 
+@dataclass(frozen=True)
+class Desk:
+    """按床序绑定。side 是座位所在的方向，架空时桌面仅能位于本床投影内。"""
+    x: float
+    y: float
+    side: str
+    loft: bool = False
+
+    @property
+    def normal(self):
+        return {"N": (0, 1), "S": (0, -1), "E": (1, 0), "W": (-1, 0)}[self.side]
+
+    def rectangle(self, width, depth, offset=0.):
+        nx, ny = self.normal
+        dx, dy = (width/2, depth/2) if ny else (depth/2, width/2)
+        x, y = self.x + nx * offset, self.y + ny * offset
+        return box(x-dx, y-dy, x+dx, y+dy)
+
+    @cached_property
+    def top(self):
+        return self.rectangle(DESK_WIDTH, DESK_DEPTH)
+
+    @cached_property
+    def chair(self):
+        return self.rectangle(.36, .36, .33 if self.loft else .025)
+
+    def clearance(self, access):
+        return self.rectangle(access, access, (access+DESK_DEPTH)/2)
+
+
+DESK_WIDTH = .80
+DESK_DEPTH = .45
+DESK_HEIGHT = .74
+LOFT_HEIGHT = 1.55
+
+
 @dataclass
 class Room:
     envelope: object
@@ -141,13 +179,27 @@ class Room:
     beds: list
     front: str
     id: str = ""
+    bed_layout: str = "flat"
+    bed_levels: list[int] | None = None
+    desks: tuple[Desk, ...] | None = None
+
+    @property
+    def levels(self):
+        # 旧版没有层位字段，不能仅凭两块投影重合推断为上下铺。
+        return self.bed_levels if self.bed_levels is not None else [1] * len(self.beds)
 
     @property
     def count(self):
         return len(self.beds)
 
+    @cached_property
+    def shape_cost(self):
+        return preference_cost(self)
+
     def to_dict(self):
         return dict(id=self.id, front=self.front, count=self.count,
+                    **({"desks": [asdict(d) for d in self.desks]} if self.desks is not None else {}),
+                    bed_layout=self.bed_layout, bed_levels=self.levels,
                     envelope=mapping(self.envelope), net=mapping(self.net),
                     door=mapping(self.door), beds=[mapping(b) for b in self.beds])
 
@@ -155,7 +207,9 @@ class Room:
     def from_dict(cls, value):
         return cls(envelope=shape(value["envelope"]), net=shape(value["net"]),
                    door=shape(value["door"]), beds=[shape(b) for b in value["beds"]],
-                   front=value["front"], id=value.get("id", ""))
+                   front=value["front"], id=value.get("id", ""),
+                   bed_layout=value.get("bed_layout", "flat"), bed_levels=value.get("bed_levels"),
+                   desks=tuple(Desk(**d) for d in value["desks"]) if "desks" in value else None)
 
 
 @dataclass

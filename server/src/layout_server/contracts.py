@@ -23,11 +23,13 @@ class PointDTO(BaseModel):
 class ReviewDTO(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     revision_id: str
+    auto_boundary: bool = False
     millimeters_per_unit: float | None = Field(default=None, gt=0, le=1000000)
     boundary_source: list[PointDTO] | None = Field(default=None, min_length=3, max_length=5000)
     exclusions_source: list[list[PointDTO]] | None = Field(default=None, max_length=100)
     exits_source: list[PointDTO] | None = Field(default=None, max_length=50)
-    confirm_geometry: Literal[True]
+    # 兼容仍发送旧勾选字段的客户端。
+    confirm_geometry: Literal[True] | None = None
 
 
 class RulesDTO(BaseModel):
@@ -145,6 +147,14 @@ class ChatMessageDTO(BaseModel):
     waste_mark: MarkSelectionDTO | None = None
 
 
+class CanvasDecisionDTO(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    decision: Literal["apply", "cancel"]
+    merge_beds: int | None = Field(default=None, ge=1, le=3)
+    confirm_non_load_bearing: bool = False
+    confirm_actual_exit: bool = False
+
+
 class ChatRunVO(BaseModel):
     id: str
     project_id: str
@@ -190,6 +200,10 @@ class MetricsVO(BaseModel):
     rooms: int
     beds: int
     room_mix: dict[str, int]
+    bed_layouts: dict[str, int] = Field(default_factory=dict)
+    upper_beds: int = 0
+    desk_count: int = 0
+    loft_beds: int = 0
     boundary_m2: float
     fixed_m2: float
     public_m2: float

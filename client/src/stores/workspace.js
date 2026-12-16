@@ -20,6 +20,7 @@ export const useWorkspace = defineStore('workspace', () => {
   const action = ref(null)
   const error = ref('')
   const activeTab = ref('constraints')
+  const autoBoundary = computed(() => capabilities.value?.tools?.includes('auto_boundary'))
   const layers = ref({ source: true, rooms: true, beds: true, corridor: true, demolition: true, remaining: false })
   const budget = ref(120)
   const selected = computed(() => projects.value.find((p) => p.id === selectedId.value) || null)
@@ -75,6 +76,7 @@ export const useWorkspace = defineStore('workspace', () => {
     const currentSequence = ++sequence
     clearTimeout(timer)
     const keepScene = preserveScene && id === selectedId.value
+    if (id !== selectedId.value) layers.value.remaining = false
     selectedId.value = id
     if (!keepScene) { scene.value = null; layout.value = null }
     jobs.value = []
@@ -82,9 +84,19 @@ export const useWorkspace = defineStore('workspace', () => {
     if (!id) { loading.value = false; return }
     loading.value = true
     try {
-      const project = await layoutApi.project(id)
-      const [drawing, taskList, result, remaining] = await Promise.all([
-        layoutApi.scene(id), layoutApi.jobs(id),
+      let project = await layoutApi.project(id)
+      let drawing
+      if (project.status === 'needs_review' && autoBoundary.value) {
+        drawing = await layoutApi.scene(id)
+        if (currentSequence !== sequence) return
+        // 旧版导入的待处理图纸只重识别一次，不覆盖已有布局或手工编辑。
+        if (!drawing.frame.unit_source && !project.has_layout && !project.can_undo && !project.active_job_id) {
+          project = await layoutApi.review(id, { revision_id: project.revision_id })
+          drawing = null
+        }
+      }
+      const [currentScene, taskList, result, remaining] = await Promise.all([
+        drawing || layoutApi.scene(id), layoutApi.jobs(id),
         project.has_layout ? layoutApi.layout(id) : Promise.resolve(null),
         layers.value.remaining && project.geometry_confirmed ? layoutApi.regions(id).catch((error) => {
           if (currentSequence === sequence) setError(error)
@@ -93,7 +105,8 @@ export const useWorkspace = defineStore('workspace', () => {
       ])
       if (currentSequence !== sequence) return
       updateProject(project)
-      scene.value = drawing
+      scene.value = currentScene
+      if (project.status === 'needs_review') activeTab.value = 'constraints'
       regions.value = remaining
       layout.value = result
       jobs.value = taskList
@@ -130,7 +143,7 @@ export const useWorkspace = defineStore('workspace', () => {
   async function importDxf(file) {
     return perform('import', async () => {
       const project = await layoutApi.importDxf(file)
-      if (project) { updateProject(project); await select(project.id) }
+      if (project) { activeTab.value = 'constraints'; updateProject(project); await select(project.id) }
       return project
     })
   }
@@ -148,11 +161,19 @@ export const useWorkspace = defineStore('workspace', () => {
     })
   }
 
-  async function confirm(data) {
+  async function adjustGeometry({ points, unit, auto = false }) {
+    if (!scene.value || loading.value || activeJob.value) return null
     return perform('review', async () => {
-      const project = await layoutApi.review(selectedId.value, { revision_id: selected.value.revision_id, ...data, confirm_geometry: true })
+      const { project_id, revision_id, frame } = scene.value
+      const data = { revision_id, millimeters_per_unit: unit }
+      if (auto) data.auto_boundary = true
+      if (points) data.boundary_source = points.map(([x, y]) => ({
+        x: x * 1000 / frame.millimeters_per_unit + frame.origin[0],
+        y: y * 1000 / frame.millimeters_per_unit + frame.origin[1],
+      }))
+      const project = await layoutApi.review(project_id, data)
       updateProject(project)
-      await select(project.id, true)
+      if (selectedId.value === project_id) await select(project.id, true)
       return project
     })
   }
@@ -197,12 +218,16 @@ export const useWorkspace = defineStore('workspace', () => {
   }
 
   async function inspectRegions() {
+    if (layers.value.remaining) {
+      layers.value.remaining = false
+      return
+    }
     return perform('regions', async () => {
       const currentSequence = sequence
       const result = await layoutApi.regions(selectedId.value)
       if (currentSequence !== sequence) return
       regions.value = result
-      layers.value.remaining = true
+      layers.value.remaining = result.length > 0
       return regions.value
     })
   }
@@ -244,6 +269,6 @@ export const useWorkspace = defineStore('workspace', () => {
   return { projects, selectedId, selected, scene, layout, jobs, regions, activeJob,
     marks, markId, selectedMark, editMark,
     capabilities, connection, connected, loading, action, error, activeTab, layers,
-    budget, canGenerate, initialize, select, importDxf, removeProject, confirm, generate, cancelJob,
+    budget, canGenerate, initialize, select, importDxf, removeProject, autoBoundary, adjustGeometry, generate, cancelJob,
     exportDxf, inspectRegions, editDrawing, refreshFromServer, setError, dispose }
 })

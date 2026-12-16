@@ -11,9 +11,10 @@ from .storage import atomic_json, new_id, now, read_json
 from .manual_demolition import prepare as prepare_demolition
 from .manual_demolition import recognize
 from .source_edit import erase_sources
+from .waste_marks import remeasure_marks
 
 
-STATE_FIELDS=("revision_id","latest_result_id","has_layout","reference","status","findings","known_exits")
+STATE_FIELDS=("revision_id","latest_result_id","has_layout","reference","status","findings","known_exits","unit_confirmed")
 
 
 def _fill_forbidden(floor, selection, original_public, areas, operation):
@@ -56,13 +57,13 @@ class DrawingEditor:
             project=self.repo.project(project_id)
             self.projects._idle(project)
             if project["revision_id"]!=request.revision_id or project["status"]!="ready":
-                raise ValueError("请先确认当前图纸的单位和边界，再重新框选")
+                raise ValueError("图纸版本已变化或尚未识别到可排房范围")
             floor=Floor.read(self.repo.floor_path(project_id,request.revision_id))
             scene=self.projects.scene(project_id)
         selection=Polygon([(p.x,p.y) for p in request.polygon])
         return recognize(floor,scene,selection).preview
 
-    def apply(self, project_id, request):
+    def apply(self, project_id, request, *, confirmed_selection=None):
         with self.repo.lock:
             project=self.repo.project(project_id)
             self.projects._idle(project)
@@ -78,7 +79,7 @@ class DrawingEditor:
                 self.repo.save_project(project)
                 return project
             if project["status"]!="ready":
-                raise ValueError("请先确认图纸单位、边界和保护对象")
+                raise ValueError("尚未识别到可排房范围，请检查图纸单位和外墙图层")
             floor=Floor.read(self.repo.floor_path(project_id,project["revision_id"]))
             scene=self.projects.scene(project_id)
             value=deepcopy(floor.to_dict())
@@ -154,7 +155,7 @@ class DrawingEditor:
                 value["exits"]=[m["point"] for m in markers]
                 operation.update(id=marker["id"],point=marker["point"])
             elif request.action=="erase":
-                if selection is None and not (request.target_type and request.target_id):
+                if selection is None and not (request.target_type and request.target_id) and not confirmed_selection:
                     raise ValueError("请选择对象或框选完整对象")
                 removed_exits=[]
                 if selection is not None and floor.exit_markers:
@@ -185,7 +186,17 @@ class DrawingEditor:
                 selected_handles=set()
                 guides=scene["floor"]["erasure_guides"]
                 remnants=[]
-                if request.target_type=="source":
+                if confirmed_selection:
+                    # 助手只传入已确认的对象集合，不把预览框当作画布全图层抹除。
+                    selected_handles=set(confirmed_selection.get("handles", []))
+                    removed_rooms=set(confirmed_selection.get("room_ids", []))
+                    remnant_ids=set(confirmed_selection.get("remnants", []))
+                    remnants=[item for item in guides["remnants"] if item["id"] in remnant_ids]
+                    if (not selected_handles.issubset(groups) or len(remnants)!=len(remnant_ids)
+                            or not removed_rooms.issubset({r.id for r in existing.rooms} if existing else set())):
+                        raise ValueError("预览对象已变化，请重新发起操作")
+                    operation["origin"]="assistant_confirmed"
+                elif request.target_type=="source":
                     target=next((e for e in scene["entities"] if e["id"]==request.target_id),None)
                     if target is None:
                         raise ValueError("底图对象不存在或已经抹除")
@@ -262,6 +273,9 @@ class DrawingEditor:
                                  total_solver_budget_seconds=report.get("total_solver_budget_seconds",report["budget_seconds"]),
                                  total_solver_elapsed_seconds=report.get("total_solver_elapsed_seconds",report["elapsed_seconds"]))
                     atomic_json(destination/"report.json",adapted)
+                    if confirmed_selection and history[-1]["latest_result_id"]:
+                        remeasure_marks(self.repo,project_id,history[-1]["latest_result_id"],ident,
+                                        updated,retained,resolve_gains=False)
                     project.update(latest_result_id=ident,has_layout=True)
                 else:
                     project["findings"]=["新增出口尚未接入原走廊，请重新生成；可撤销本次标记恢复原方案"

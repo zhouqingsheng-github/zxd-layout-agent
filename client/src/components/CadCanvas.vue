@@ -1,11 +1,14 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { layoutApi } from '../api/layout'
-import { AimOutlined, BorderOuterOutlined, CheckOutlined, ClearOutlined, CloseOutlined, DragOutlined, EnvironmentOutlined, LayoutOutlined, MinusOutlined, PlusOutlined, ScanOutlined, ScissorOutlined, ShopOutlined, StopOutlined, UndoOutlined } from '@ant-design/icons-vue'
+import { AimOutlined, BlockOutlined, BorderOuterOutlined, ClearOutlined, CloseOutlined, DragOutlined, EnvironmentOutlined, LayoutOutlined, MinusOutlined, PlusOutlined, ScanOutlined, ScissorOutlined, ShopOutlined, StopOutlined, UndoOutlined } from '@ant-design/icons-vue'
+import LayoutPreview from './LayoutPreview.vue'
+import { furnishAreas } from '../preview/publicAreas'
+import { drawPublicSymbols } from '../preview/publicSymbols'
 
-const props = defineProps({ scene: Object, result: Object, layers: Object, regions: Array, loading: Boolean, drawing: Boolean,
+const props = defineProps({ scene: Object, result: Object, layers: Object, regions: Array, loading: Boolean,
   tool: { type: String, default: 'pan' }, editable: Boolean, busy: Boolean, canUndo: Boolean, markId: String })
-const emit = defineEmits(['boundary', 'cancel-drawing', 'tool', 'edit', 'notice', 'mark'])
+const emit = defineEmits(['tool', 'edit', 'notice', 'mark', 'hide-regions'])
 const container = ref(null)
 const canvas = ref(null)
 const topbar = ref(null)
@@ -32,8 +35,30 @@ const modeHint = computed(() => props.tool === 'erase' ? '点选或框选对象�
     : `拖出矩形，保存为${areaTools.find((item) => item.key === props.tool)?.name || '功能区域'}`)
 const viewport = ref({ width: 1, height: 1 })
 const camera = ref({ scale: 1, x: 0, y: 0, fitted: 1 })
-const points = ref([])
 const pointer = ref(null)
+const places = computed(() => furnishAreas(props.scene?.floor, props.result?.layout))
+const previewLayout = computed(() => props.result?.layout || { rooms: [], corridor: null })
+const canPreview = computed(() => Boolean(props.scene?.floor &&
+  (previewLayout.value.rooms.length || places.value.length) && (!props.result ||
+    (props.result.project_id === props.scene.project_id && props.result.revision_id === props.scene.revision_id))))
+// null 为平面，空字符串为整层鸟瞰，其余为客房或公区标识。
+const previewRoom = ref(null)
+const hovering = shallowRef(null)
+function deskAt(room, point) {
+  return props.layers.beds && room?.deskPaths?.find(desk => contains(desk.top, point))
+}
+const hoverLabel = computed(() => {
+  const room = hovering.value
+  if (room?.place) return room.place.name
+  if (!room || !pointer.value || !props.layers.beds) return room?.id
+  const desk = deskAt(room, pointer.value)
+  if (desk) return desk.id + (desk.loft ? ' 上床下桌' : ' 书桌')
+  const index = room.beds.findIndex(bed => contains(bed, pointer.value))
+  const pod = room.bed_symbols?.[index]?.pod
+  if (pod?.stacked) return `${room.id} 下${pod.pair[0]} 上${pod.pair[1]}`
+  return pod?.loft ? pod.id + ' 架空床' : pod?.id || room.id
+})
+const previewing = computed(() => canPreview.value && previewRoom.value !== null)
 const zoomPercent = computed(() => Math.round(camera.value.scale / camera.value.fitted * 100))
 let sourcePaths = []
 let sourceHits = []
@@ -150,7 +175,15 @@ function compile() {
   for (const key of ['boundary', 'fixed', 'columns', 'public']) shapes[key] = pathFor(props.scene?.floor?.[key])
   shapes.corridor = pathFor(props.result?.layout.corridor)
   shapes.marks = (props.result?.waste_marks || []).map(mark => ({ ...mark, path: pathFor(mark.geometry) }))
-  shapes.publicAreas = (props.scene?.floor?.public_areas || []).map((area) => ({ ...area, path: pathFor(area.geometry) }))
+  shapes.publicAreas = (props.scene?.floor?.public_areas || []).map(area => {
+    const path = pathFor(area.geometry)
+    const place = places.value.find(place => place.id === area.id)
+    const kiosk = place?.kiosk
+    const terminal = kiosk && { id: kiosk.id, place: kiosk,
+      geometry: { type: 'MultiPolygon', coordinates: [...kiosk.envelope, kiosk.approach] },
+      envelopePath: pathFor({ type: 'Polygon', coordinates: kiosk.envelope[0] }) }
+    return { ...area, path, envelopePath: path, place, terminal }
+  })
   shapes.guides = wallGuides(props.scene?.floor)
   // public 包括禁区。分开绘制，保留遮罩下的原图和柱位。
   shapes.reserved = new Path2D(shapes.public)
@@ -161,11 +194,21 @@ function compile() {
   shapes.exits = props.scene?.floor?.exit_markers || (props.scene?.floor?.exits || []).map((point, index) => ({ id: `E${String(index + 1).padStart(2, '0')}`, point, confirmed_actual_exit: false }))
   roomPaths = (props.result?.layout.rooms || []).map((room) => ({
     ...room, envelopePath: pathFor(room.envelope), netPath: pathFor(room.net), doorPath: pathFor(room.door),
+    deskPaths: (room.bed_symbols || []).filter(s => s.desk).map(({ desk }) => ({
+      ...desk, topPath: pathFor(desk.top), seatPath: pathFor(desk.chair), center: centroid(desk.top),
+    })),
     bedPaths: room.beds.map((bed, index) => {
       const symbol = room.bed_symbols?.[index]
-      return { frame: pathFor(bed), pillow: pathFor(symbol?.pillow), cover: pathFor(symbol?.cover), folds: (symbol?.folds || []).map(pathFor) }
+      const pod = symbol?.pod
+      const polyline = coordinates => pathFor({ type: 'LineString', coordinates })
+      const cabin = pod && {
+        outline: polyline(pod.outline), curtains: pod.curtains.map(polyline),
+        upper: pod.level === 2, pair: pod.pair, loft: pod.loft, ladder: pod.ladder?.length && polyline(pod.ladder),
+        number: pod.number, center: centroid(bed),
+      }
+      return { frame: pathFor(bed), pillow: pathFor(symbol?.pillow), cover: pathFor(symbol?.cover), folds: (symbol?.folds || []).map(pathFor), cabin }
     }),
-    center: centroid(room.net),
+    center: room.label_point || centroid(room.net),
   }))
   paint()
 }
@@ -179,6 +222,7 @@ function centroid(geometry) {
 
 function fit() {
   if (!props.scene?.bounds) return
+  hovering.value = null
   const [x, y, xx, yy] = props.scene.bounds
   const top = toolbarHeight.value + 72
   const availableHeight = Math.max(1, viewport.value.height - top - 40)
@@ -188,6 +232,7 @@ function fit() {
 }
 
 function zoom(multiplier, location) {
+  hovering.value = null
   const { scale, x, y } = camera.value
   const at = location || [viewport.value.width / 2, viewport.value.height / 2]
   const next = Math.max(camera.value.fitted * .15, Math.min(camera.value.fitted * 30, scale * multiplier))
@@ -204,46 +249,83 @@ function world(pixel) {
   return [(pixel[0] - camera.value.x) / camera.value.scale, (camera.value.y - pixel[1]) / camera.value.scale]
 }
 
+function openPreview(roomId = '') {
+  if (!canPreview.value || props.loading || drag || pendingDemolition.value || pendingExit.value) return
+  if (props.tool !== 'pan') emit('tool', 'pan')
+  hovering.value = pointer.value = null
+  previewRoom.value = roomId
+}
+
+function closePreview() {
+  previewRoom.value = null
+  nextTick(() => canvas.value?.focus({ preventScroll: true }))
+}
+
+function previewHit(point) {
+  if (!canPreview.value || props.loading || props.tool !== 'pan') return
+  const area = shapes.publicAreas.find(area => area.place && contains(area.geometry, point))
+  if (area?.terminal && contains(area.terminal.geometry, point)) return area.terminal
+  if (area) return area
+  if (props.layers.rooms) return roomPaths.find(room => contains(room.envelope, point))
+  if (props.layers.beds) return roomPaths.find(room => deskAt(room, point) || room.beds.some(bed => contains(bed, point)))
+}
+
+function overview(event) {
+  if (props.tool !== 'pan' || props.busy) return
+  const point = world(local(event))
+  if (!markAt(point) && !previewHit(point)) openPreview()
+}
+
 function down(event) {
-  if (event.button !== 0) return
+  if (event.button !== 0 || !event.isPrimary) return
   if (props.tool !== 'pan' && !props.editable) return
-  if (props.busy && (props.tool !== 'pan' || props.drawing)) return
+  if (props.busy && props.tool !== 'pan') return
+  hovering.value = null
   canvas.value.setPointerCapture(event.pointerId)
   drag = { pixel: local(event), x: camera.value.x, y: camera.value.y, moved: false }
 }
 
 function move(event) {
+  if (!event.isPrimary) return
   const pixel = local(event)
   pointer.value = world(pixel)
-  if (drag && !props.drawing && props.tool === 'pan') {
+  if (!drag && props.tool === 'pan' && !props.busy) {
+    hovering.value = markAt(pointer.value) ? null : previewHit(pointer.value)
+  }
+  if (drag && props.tool === 'pan') {
     const dx = pixel[0] - drag.pixel[0], dy = pixel[1] - drag.pixel[1]
     if (Math.hypot(dx, dy) > 3) drag.moved = true
     camera.value = { ...camera.value, x: drag.x + dx, y: drag.y + dy }
   }
-  if (props.drawing || drag || props.tool === 'erase') paint()
+  if (drag || props.tool === 'erase') paint()
 }
 
-function pickMark([x, y]) {
+function markAt([x, y]) {
   const marks = [...(shapes.marks || [])].reverse()
-  const hit = marks.find(({ bounds: [a, , , d] }) => Math.hypot(x - a, y - d) * camera.value.scale <= 12)
+  return marks.find(({ bounds: [a, , , d] }) => Math.hypot(x - a, y - d) * camera.value.scale <= 12)
     || marks.find(({ bounds: [a, b, c, d] }) => x >= a && x <= c && y >= b && y <= d)
-  if (hit) emit('mark', { id: hit.id })
 }
 
 function up(event) {
-  if (props.drawing && drag && Math.hypot(...local(event).map((n, i) => n - drag.pixel[i])) < 4) {
-    const point = world(local(event))
-    const previous = points.value.at(-1)
-    if (!previous || Math.hypot(point[0] - previous[0], point[1] - previous[1]) > .01) points.value.push(point)
-    paint()
-  } else if (drag && !props.drawing && props.tool === 'pan' && !drag.moved && !props.busy) {
-    pickMark(world(local(event)))
+  if (!event.isPrimary) return
+  if (drag && props.tool === 'pan' && !drag.moved && !props.busy) {
+    const pixel = local(event)
+    if (Math.hypot(pixel[0] - drag.pixel[0], pixel[1] - drag.pixel[1]) <= 3) {
+      const point = world(pixel)
+      const mark = markAt(point)
+      const room = !mark && previewHit(point)
+      drag = null
+      if (mark) emit('mark', { id: mark.id })
+      else if (room) openPreview(deskAt(room, point)?.id || room.id)
+    }
   } else if (drag && props.tool !== 'pan' && !props.busy) {
     const start = world(drag.pixel), end = world(local(event))
     const distance = Math.hypot(...local(event).map((n, i) => n - drag.pixel[i]))
     if (props.tool === 'waste') {
-      if (distance < 5) pickMark(end)
-      else {
+      if (distance < 5) {
+        const mark = markAt(end)
+        if (mark) emit('mark', { id: mark.id })
+      } else {
         const bounds = dragBounds(start, end)
         if (bounds[0] === bounds[2] || bounds[1] === bounds[3]) emit('notice', '请拖出矩形标记范围')
         else if (props.result) emit('mark', { bounds })
@@ -422,16 +504,11 @@ function highlightErase(stroke) {
   }
 }
 
-function complete() {
-  if (points.value.length < 3) return
-  emit('boundary', points.value.map((p) => [...p]))
-  points.value = []
-  paint()
-}
-
 function keyboard(event) {
-  if (event.key === 'Escape') emit('cancel-drawing')
-  if (event.key === 'Enter' && props.drawing) complete()
+  if (event.key === 'Escape') {
+    if (props.tool === 'pan' && props.layers.remaining) emit('hide-regions')
+    else emit('tool', 'pan')
+  }
   if (event.key === '+' || event.key === '=') zoom(1.2)
   if (event.key === '-') zoom(1 / 1.2)
   if (event.key.toLowerCase() === 'f') fit()
@@ -469,14 +546,17 @@ function render() {
   if (props.layers.source) sourcePaths.forEach((path) => stroke(path, '#9AA6B0', .65))
   if (props.scene?.floor) {
     fill(shapes.fixed, '#C8D0D5'); fill(shapes.columns, '#61717A'); fill(shapes.reserved, '#D7DFE4')
-    stroke(shapes.boundary, '#697984', 1.2)
+    stroke(shapes.boundary, props.result ? '#697984' : '#326BE9', props.result ? 1.2 : 1.6)
   }
   for (const area of shapes.publicAreas || []) {
     fill(area.path, areaTools.find((item) => item.key === area.kind)?.fill || '#DFE8F3')
     stroke(area.path, area.kind === 'forbidden' ? '#D47575' : '#92A0AF', 1)
-    ctx.save(); ctx.translate(...(area.label_point || centroid(area.geometry))); ctx.scale(1, -1)
+    const place = area.place
+    if (place) drawPublicSymbols(ctx, place, scale)
+    const label = place?.label || area.label_point || centroid(area.geometry)
+    ctx.save(); ctx.translate(...label); ctx.scale(1, -1)
     ctx.font = `${Math.max(9, Math.min(13, scale * .4)) / scale}px -apple-system, "PingFang SC", sans-serif`
-    ctx.fillStyle = '#657887'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(area.name, 0, 0); ctx.restore()
+    ctx.fillStyle = '#516674'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(place?.name || area.name, 0, 0); ctx.restore()
   }
   if (props.layers.corridor && props.result) { fill(shapes.corridor, '#E6EDF7'); stroke(shapes.corridor, '#A3B7D2', .7) }
   for (const room of roomPaths) {
@@ -485,10 +565,78 @@ function render() {
       stroke(room.envelopePath, '#7B9584', .65)
     }
     if (props.layers.beds) for (const bed of room.bedPaths) {
-      fill(bed.frame, '#FCFDFE'); stroke(bed.frame, '#526E82', 1)
+      if (bed.cabin?.upper) continue
+      fill(bed.frame, '#FCFDFE')
+      if (!bed.cabin) stroke(bed.frame, '#526E82', 1)
       fill(bed.cover, '#EDF2F6'); stroke(bed.cover, '#93A6B4', .6)
       fill(bed.pillow, '#FFFDF8'); stroke(bed.pillow, '#71899C', .8)
       bed.folds.forEach((fold) => stroke(fold, '#8B9FAE', .65))
+      if (bed.cabin) {
+        stroke(bed.cabin.outline, '#805B40', Math.min(4, Math.max(1.15, scale * .045)))
+        for (const curtain of bed.cabin.curtains) stroke(curtain, '#087C79', Math.min(2, Math.max(1, scale * .019)))
+        if (bed.cabin.ladder) stroke(bed.cabin.ladder, '#BD6629', Math.min(4, Math.max(1.5, scale * .04)))
+        const pair = bed.cabin.pair
+        if (!bed.cabin.loft && (scale >= 17 || (pair && scale >= 9))) {
+          const size = Math.min(12, Math.max(7, scale * (pair ? .25 : .3)))
+          const detailed = pair && scale >= 26
+          const width = size * (detailed ? 2.72 : 1.84), height = size * (detailed ? 2.55 : 1.28)
+          ctx.save(); ctx.translate(...bed.cabin.center); ctx.scale(1 / scale, -1 / scale)
+          ctx.fillStyle = pair ? '#8E4926' : '#22575A'
+          ctx.beginPath(); ctx.roundRect(-width / 2, -height / 2, width, height, size * .22); ctx.fill()
+          ctx.font = `600 ${size}px -apple-system, sans-serif`
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#fff'
+          if (detailed) {
+            ctx.fillText('上' + pair[1], 0, -size * .56)
+            ctx.fillText('下' + pair[0], 0, size * .63)
+          } else ctx.fillText(pair ? '×2' : bed.cabin.number, 0, .5)
+          ctx.restore()
+        }
+      }
+    }
+    if (props.layers.beds) for (const desk of room.deskPaths) {
+      fill(desk.seatPath, '#57928B')
+      stroke(desk.seatPath, '#325B58', .65)
+      fill(desk.topPath, desk.loft ? '#FFD398' : '#F3D8AF')
+      stroke(desk.topPath, '#8D623F', .85)
+      if (scale >= 26) {
+        ctx.save()
+        ctx.translate(...desk.center)
+        const vertical = desk.side === 'W' || desk.side === 'E'
+        if (vertical) ctx.rotate(Math.PI / 2)
+        ctx.scale(1, -1)
+        if (scale >= 62) {
+          const side = desk.side === 'W' || desk.side === 'N' ? -1 : 1
+          // 阅读灯与凳子朝向帮助俯视时分辨书桌的使用面。
+          ctx.save()
+          ctx.scale(side, side)
+          ctx.fillStyle = '#A46E41'
+          ctx.fillRect(-.39, .19, .78, .03)
+          ctx.fillStyle = '#315858'
+          ctx.beginPath()
+          ctx.arc(-.30, -.124, .058, 0, 2 * Math.PI)
+          ctx.fill()
+          ctx.fillRect(-.30, -.137, .16, .028)
+          ctx.fillStyle = '#FFF7E2'
+          ctx.fillRect(.235, -.135, .112, .155)
+          ctx.fillStyle = '#B58D67'
+          ctx.fillRect(.219, -.135, .016, .155)
+          if (!desk.loft) {
+            ctx.strokeStyle = '#476E66'
+            ctx.lineWidth = .014
+            ctx.setLineDash([.024, .025])
+            ctx.beginPath()
+            ctx.roundRect(-.18, -.155, .36, .36, .05)
+            ctx.stroke()
+          }
+          ctx.restore()
+        }
+        ctx.font = `600 ${Math.min(11 / scale, desk.loft ? .21 : .28)}px "PingFang SC", sans-serif`
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        ctx.fillStyle = '#693F22'
+        ctx.fillText((desk.loft ? '床下' : '桌') + desk.number, 0, 0)
+        ctx.restore()
+      }
     }
     if (props.layers.rooms && scale >= 8) {
       ctx.save(); ctx.translate(...room.center); ctx.scale(1, -1)
@@ -499,7 +647,11 @@ function render() {
   }
   if (props.layers.remaining) for (const region of props.regions || []) {
     const path = pathFor(region.geometry)
-    fill(path, '#EFA44F33'); stroke(path, '#D99B4E', 1)
+    stroke(path, '#D99B4E', 1.25)
+  }
+  if (hovering.value) {
+    fill(hovering.value.envelopePath, '#326BE920')
+    stroke(hovering.value.envelopePath, '#326BE9', 2)
   }
   if (props.layers.demolition) for (const scope of shapes.demolition || []) {
     ctx.setLineDash([5 / scale, 3 / scale]); stroke(scope.path, '#DA5E59', 1.6); ctx.setLineDash([])
@@ -525,12 +677,6 @@ function render() {
     ctx.setLineDash([5 / scale, 3 / scale]); ctx.strokeStyle = '#CF5B55'; ctx.lineWidth = 1.5 / scale
     ctx.strokeRect(start.x, start.y, end.x - start.x, end.y - start.y); ctx.setLineDash([])
   }
-  if (props.drawing && points.value.length) {
-    ctx.beginPath(); ctx.moveTo(...points.value[0]); points.value.slice(1).forEach((p) => ctx.lineTo(...p))
-    if (pointer.value) ctx.lineTo(...pointer.value)
-    ctx.strokeStyle = '#326BE9'; ctx.lineWidth = 2 / scale; ctx.stroke()
-    for (const point of points.value) { ctx.beginPath(); ctx.arc(...point, 3 / scale, 0, Math.PI * 2); ctx.fillStyle = '#326BE9'; ctx.fill() }
-  }
   for (const mark of shapes.marks || []) {
     const selected = mark.id === props.markId
     const [a, b, c, d] = mark.bounds
@@ -550,8 +696,8 @@ function render() {
     ctx.fillText(String(mark.number), 0, .5, 17)
     ctx.restore()
   }
-  if (props.tool === 'erase' && !props.drawing) highlightErase(stroke)
-  if (drag && pointer.value && !props.drawing && !['pan', 'exit'].includes(props.tool)) {
+  if (props.tool === 'erase') highlightErase(stroke)
+  if (drag && pointer.value && !['pan', 'exit'].includes(props.tool)) {
     const [x, y, xx, yy] = dragBounds(world(drag.pixel), pointer.value)
     const w = xx - x, h = yy - y
     const red = ['erase', 'demolish', 'forbidden'].includes(props.tool)
@@ -573,11 +719,19 @@ watch(() => [props.scene, props.result], async ([scene], [previous]) => {
   await nextTick(); compile()
   if (scene?.project_id !== previous?.project_id || JSON.stringify(scene?.bounds) !== JSON.stringify(previous?.bounds)) fit()
 })
-watch(() => [props.layers, props.regions], paint, { deep: true })
+watch(hovering, paint)
+watch(() => [props.layers, props.regions], () => {
+  hovering.value = null
+  previewRoom.value = null
+  paint()
+}, { deep: true })
+watch([() => props.scene?.project_id, () => props.scene?.revision_id, canPreview], () => { previewRoom.value = null })
+watch(() => props.tool, tool => { if (tool !== 'pan') previewRoom.value = null })
+watch(() => props.busy, () => { hovering.value = null })
 watch(() => props.markId, paint)
-watch(() => props.drawing, () => { points.value = []; paint() })
 watch([() => props.scene?.project_id, () => props.scene?.revision_id, () => props.result?.result_id, () => props.tool], () => {
   drag = null
+  hovering.value = null
   pointer.value = null
   cancelDemolition()
 })
@@ -599,14 +753,26 @@ onMounted(() => {
   compile(); fit()
 })
 onBeforeUnmount(() => { pendingDemolition.value = null; observer?.disconnect(); toolbarObserver?.disconnect(); cancelAnimationFrame(frame) })
-defineExpose({ fit, zoom })
+async function showView({ action, room_id: roomId, tool }) {
+  if (drag || pendingDemolition.value || pendingExit.value) return
+  previewRoom.value = null
+  emit('tool', action === 'tool' ? tool : 'pan')
+  await nextTick()
+  if (action === 'overview') openPreview()
+  if (action === 'walk') openPreview(roomId || roomPaths[0]?.id)
+  if (action === 'fit') fit()
+  if (action === 'zoom_in') zoom(1.2)
+  if (action === 'zoom_out') zoom(1 / 1.2)
+}
+defineExpose({ fit, zoom, showView })
 </script>
 
 <template>
   <section class="cad-surface" ref="container" aria-label="CAD 平面图画布" :style="{ '--cad-toolbar-height': `${toolbarHeight}px` }">
+    <div class="cad-plane" :inert="previewing" :class="{ covered: previewing }">
     <div class="cad-topbar" ref="topbar">
     <div class="canvas-edit-tools" role="toolbar" aria-label="基础绘图工具">
-      <a-button size="small" :type="tool === 'pan' && !drawing ? 'primary' : 'text'" @click="emit('tool', 'pan')" title="拖动平移"><DragOutlined /><span>平移</span></a-button>
+      <a-button size="small" :type="tool === 'pan' ? 'primary' : 'text'" @click="emit('tool', 'pan')" title="拖动平移"><DragOutlined /><span>平移</span></a-button>
       <a-button size="small" :type="tool === 'waste' ? 'primary' : 'text'" :disabled="!result || !editable || busy" @click="emit('tool', 'waste')" :title="result ? '框选本方案中想进一步利用的空间' : '排房后可标记浪费的空间'"><ScanOutlined /><span>标记浪费</span></a-button>
       <a-button size="small" :type="tool === 'erase' ? 'primary' : 'text'" :disabled="!editable || busy" @click="emit('tool', 'erase')" title="点选或框选完整对象，可清理门窗残线，房间按整间抹除"><ClearOutlined /><span>抹除</span></a-button>
       <a-button v-for="item in areaTools" :key="item.key" size="small" :type="tool === item.key ? 'primary' : 'text'" :disabled="!editable || busy" @click="emit('tool', item.key)"><component :is="item.icon" /><span>{{ item.label }}</span></a-button>
@@ -617,6 +783,8 @@ defineExpose({ fit, zoom })
       <a-button v-else size="small" type="text" :disabled="!canUndo || busy" @click="emit('edit', { action: 'undo' })" aria-label="撤销编辑"><UndoOutlined /></a-button>
     </div>
     <div class="canvas-tools">
+      <a-button v-if="canPreview" size="small" aria-label="3D 鸟瞰" title="单击房间漫游，双击空白处鸟瞰" :disabled="loading" @click="openPreview()"><BlockOutlined />3D 鸟瞰</a-button>
+      <span v-if="canPreview" class="tool-divider"></span>
       <a-button size="small" @click="fit" aria-label="适应画布"><AimOutlined />适应画布</a-button>
       <span class="tool-divider"></span>
       <a-button type="text" size="small" aria-label="缩小" @click="zoom(1 / 1.2)"><MinusOutlined /></a-button>
@@ -625,18 +793,20 @@ defineExpose({ fit, zoom })
     </div>
     </div>
     <div class="canvas-mode-hint" v-if="tool !== 'pan'">{{ modeHint }}<span>Esc 退出</span></div>
-    <div v-if="drawing" class="drawing-tools">
-      <span>逐点标出边界 · {{ points.length }} 个点</span>
-      <a-button type="primary" size="small" :disabled="points.length < 3" @click="complete"><CheckOutlined />完成</a-button>
-      <a-button type="text" size="small" @click="emit('cancel-drawing')" aria-label="取消画边界"><CloseOutlined /></a-button>
-    </div>
-    <canvas ref="canvas" class="cad-canvas" :class="{ drawing: drawing || tool !== 'pan' }" tabindex="0" aria-label="拖动画布平移，滚轮缩放，F键适应画布"
-      @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="drag = null; paint()" @pointerleave="pointer = null; paint()"
+    <canvas ref="canvas" class="cad-canvas" :class="{ drawing: tool !== 'pan', enterable: hovering }" tabindex="0" aria-label="拖动画布平移，滚轮缩放，F键适应画布，单击房间漫游，双击空白处鸟瞰"
+      @pointerdown="down" @pointermove="move" @pointerup="up" @pointercancel="drag = null; paint()" @pointerleave="pointer = hovering = null; paint()" @dblclick="overview"
       @wheel.prevent="zoom(Math.exp(-$event.deltaY * .0015), local($event))" @keydown="keyboard" />
+    <div v-if="hovering && pointer" class="room-hover" :style="{
+      left: Math.min(viewport.width - 66, Math.max(66, camera.x + pointer[0] * camera.scale)) + 'px',
+      top: Math.max(40, camera.y - pointer[1] * camera.scale) + 'px',
+    }">{{ hoverLabel }} · 点击漫游</div>
     <div v-if="loading" class="canvas-loading"><a-spin /><span>读取真实图纸…</span></div>
-    <div v-else-if="!scene" class="canvas-empty"><AimOutlined /><strong>导入 DXF，开始布局</strong><span>确认可排范围后生成房间与床位</span></div>
+    <div v-else-if="!scene" class="canvas-empty"><AimOutlined /><strong>导入 DXF，开始布局</strong><span>自动识别可排房范围</span></div>
     <div class="canvas-coordinate" v-if="scene"><span>米 · Y 向上</span><span v-if="pointer">X {{ pointer[0].toFixed(2) }}　Y {{ pointer[1].toFixed(2) }}</span></div>
     <div class="canvas-scale" v-if="scene"><span :style="{ width: `${Math.max(20, camera.scale * (camera.scale < 25 ? 5 : 1))}px` }"></span>{{ camera.scale < 25 ? 5 : 1 }} m</div>
+    </div>
+    <LayoutPreview v-if="previewing" :key="result?.result_id" :floor="scene.floor" :layout="previewLayout"
+      :room-id="previewRoom" @close="closePreview" />
     <a-modal :open="Boolean(pendingDemolition?.preview)" title="确认隔墙拆改范围" ok-text="确认拆改" cancel-text="取消" :ok-button-props="{ disabled: !demolitionConfirmed || busy, danger: true }" @ok="confirmDemolition" @cancel="cancelDemolition">
       <canvas ref="demolitionPreview" class="demolition-preview" width="944" height="408" aria-label="红色为本次选中的墙线"></canvas>
       <p v-if="pendingDemolition?.preview" class="muted-copy">只拆改标红的 {{ pendingDemolition.preview.lines.length }} 段墙线，已跳过边界和保护区域。原图保留，操作可撤销。</p>
@@ -653,5 +823,13 @@ defineExpose({ fit, zoom })
 </template>
 
 <style scoped>
+.cad-plane { position: absolute; inset: 0; }
+.cad-plane.covered { visibility: hidden; }
+.cad-canvas.enterable { cursor: pointer; }
+.room-hover { position: absolute; transform: translate(-50%, calc(-100% - 12px)); pointer-events: none; white-space: nowrap; color: #fff; background: #192d40e6; border-radius: 5px; padding: 6px 10px; font-size: 12px; }
+@container (max-width: 355px) {
+  .cad-topbar .canvas-tools { padding-inline: 2px; gap: 0; }
+  .canvas-tools .ant-btn { padding-inline: 4px; }
+}
 .demolition-preview { display: block; width: 100%; height: auto; margin: 12px 0; background: #F1F4F8; border: 1px solid #DFE5EB; border-radius: 6px; }
 </style>

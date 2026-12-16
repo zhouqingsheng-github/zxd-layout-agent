@@ -120,14 +120,14 @@ def solve(floor, seconds=60, seed=0, progress=None):
     best.rooms.sort(key=lambda r: (round(r.net.centroid.y, 4), round(r.net.centroid.x, 4)))
     for i, room in enumerate(best.rooms, 1):
         room.id = f"R{i:03d}"
-    final = validate(floor, best)
+    final = validate(floor, best, enforce_shape=True)
     if not final["passed"]:
         raise RuntimeError("最终几何校验失败："+"；".join(final["errors"][:5]))
     best.diagnostics.update(engine="通路粗筛与可变切分-0.3.0", case_digest=floor.digest,
                             seed=seed, budget_seconds=seconds, elapsed_seconds=time.monotonic()-started,
                             topology_trials=trials, trace=trace, validation=final,
                             global_optimum_proven=False, agent_enabled=False,
-                            quality_priority=["实际床位最多", "小于最低单床面积的零碎余量最少", "客房净面积最大"],
+                            quality_priority=["实际床位最多", "减少狭长房和过长门前空段", "小于最低单床面积的零碎余量最少", "客房净面积最大"],
                             limitations=["只搜索正交房间和离散通路候选，未证明全局最优",
                                          "当前图纸的实际出口及规范适用条件尚未完整录入",
                                          "三人房只补入已选单/双人房之外的剩余空间"])

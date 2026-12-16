@@ -86,7 +86,7 @@ def main():
         report = dict(status="completed", engine="独立算法-"+strategy, case_digest=floor.digest,
                       core_source_sha256=source_hash(), rules=asdict(floor.rules),
                       budget_seconds=args.seconds, elapsed_seconds=elapsed, strategy=strategy,
-                      seed=args.seed, cache=False, validation=validate(floor, layout),
+                      seed=args.seed, cache=False, validation=validate(floor, layout, enforce_shape=strategy != "marked"),
                       metrics=metrics(floor, layout), layout=layout.to_dict(),
                       environment=dict(python=platform.python_version(), platform=platform.platform(),
                          packages={n: importlib.metadata.version(n) for n in ("ezdxf", "shapely", "pyscipopt", "numpy")}))

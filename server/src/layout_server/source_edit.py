@@ -144,7 +144,9 @@ def erase_sources(floor, scene, value, selected, operation, remnants=()):
     if selected:
         record = dict(version=2, source_sha256=floor.source["sha256"], handles=handles,
                       direct_handles=sorted(set(previous.get("direct_handles", [])) | selected),
-                      confirmation="用户通过画布直接抹除所选底图对象，可撤销，原始 DXF 保留")
+                      confirmation=("用户确认助手预览后抹除所选底图对象，可撤销，原始 DXF 保留"
+                                    if operation.get("origin") == "assistant_confirmed" else
+                                    "用户通过画布直接抹除所选底图对象，可撤销，原始 DXF 保留"))
         provenance["source_erasure"] = record
     original = scene["entities"]
     remaining = [e for e in original if e["source_handle"] not in selected]

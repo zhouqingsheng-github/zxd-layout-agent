@@ -14,8 +14,11 @@ from shapely.geometry import LineString, box
 from shapely.ops import unary_union
 
 from .candidates import generate
+from .desks import desks_for
+from .furnishing import make_room
 from .corridor_search import door_connected, moving_proposals, pruning_proposals
 from .model import Layout, parts
+from .room_shape import MAX_ENTRY_GAP, conforms, entry_gap
 from .routing import RoutingGrid
 from .selection import greedy, score, select
 from .validation import AREA_TOL, LENGTH_TOL, corridor_envelope, metrics, quality_key, topology, validate
@@ -34,6 +37,25 @@ def pockets(floor, layout):
 def column_zones(floor):
     """柱体只用于定位周边重排窗口，不计为可用空间。"""
     return sorted(parts(floor.columns), key=lambda p: p.bounds)
+
+
+def _capacity_candidates(floor, layout):
+    """不动走廊和房界，比较增床与缩短入门空距的摆法。"""
+    corridor = layout.corridor.buffer(LENGTH_TOL)
+    for room in layout.rooms:
+        x, y, xx, yy = room.envelope.bounds
+        a, b, depth = (x, xx, yy-y) if room.front in ("N", "S") else (y, yy, xx-x)
+        face = {"N": yy, "S": y, "E": xx, "W": x}[room.front]
+        for count in (room.count + 1, room.count):
+            if count == room.count and entry_gap(room) <= MAX_ENTRY_GAP:
+                continue
+            if count > 3 or (count == 3 and not floor.rules.allow_residual_triples):
+                continue
+            if room.net.area + AREA_TOL < count * floor.rules.area_per_bed:
+                continue
+            proposal = make_room(floor, room.front, a, face, b-a, depth, count, corridor=corridor)
+            if proposal and proposal.envelope.symmetric_difference(room.envelope).area <= AREA_TOL:
+                yield proposal
 
 
 def _branch_networks(floor, layout, pocket, grid):
@@ -112,6 +134,27 @@ def _neighborhood(floor, layout, pocket, corridor):
     return local_floor, frozen, removed, region
 
 
+def _reshape(floor, layout, end, seed):
+    """旧版超长房不作保底。先补原走廊两侧空位，再允许重新切分相邻房。"""
+    start = time.monotonic()
+    kept = [r for r in layout.rooms if conforms(r) and r.desks]
+    blocked = unary_union([r.envelope for r in kept])
+    extra, _ = generate(floor, layout.corridor, start+(end-start)*.25,
+                        extra_blocked=blocked, max_depth_levels=8)
+    ids, _ = greedy(extra, floor.rules)
+    base = kept+[extra[i] for i in ids]
+    candidate = Layout(base, layout.corridor, layout.centerlines, dict(layout.diagnostics))
+    valid = base and validate(floor, candidate, enforce_shape=True)["passed"]
+    pool, _ = generate(floor, layout.corridor, start+(end-start)*.56, max_depth_levels=5)
+    chosen, _ = select(base+pool, floor, end, seed, incumbent=list(range(len(base))) if valid else None)
+    proposal = replace(candidate, rooms=chosen)
+    if chosen and validate(floor, proposal, enforce_shape=True)["passed"]:
+        return proposal
+    if valid:
+        return candidate
+    raise ValueError("原通路下未找到满足房间比例和床型要求的组合，请重新生成整层方案")
+
+
 def refine(floor, layout, seconds=60, seed=0, progress=None, *, priority_zone=None):
     if not math.isfinite(seconds) or seconds < 5:
         raise ValueError("邻域重排预算至少为5秒")
@@ -131,11 +174,11 @@ def refine(floor, layout, seconds=60, seed=0, progress=None, *, priority_zone=No
         if priority is None:
             raise ValueError("优先区域不属于当前基线")
     best = Layout.from_dict(layout.to_dict())
-    working = best
-    best_score = score(best.rooms)
     initial_metrics = metrics(floor, best)
-    best_measurements = initial_metrics
-    best_quality = quality_key(initial_metrics)
+    for room in best.rooms:
+        room.desks = desks_for(room, floor.rules.bed_access)
+        if room.id in initial_check["desk_issues"]:
+            room.desks = ()
     trace, accepted, trials = [], 0, 0
     work_moves, pruned, released_targets = 0, 0, []
     grid = None
@@ -149,6 +192,28 @@ def refine(floor, layout, seconds=60, seed=0, progress=None, *, priority_zone=No
             progress(event)
 
     notify("剩余空间重排开始", beds=score(layout.rooms)[0], seconds=seconds)
+    rebuild = set(initial_check["shape_violations"]) | set(initial_check["desk_issues"])
+    if rebuild:
+        best = _reshape(floor, best, started+min(24, seconds*.46), seed)
+        notify("重新切分狭长房和缺桌房间", affected=len(rebuild), beds=score(best.rooms)[0])
+    working = best
+    best_score = score(best.rooms)
+    best_measurements = metrics(floor, best) if rebuild else initial_metrics
+    best_quality = quality_key(best_measurements)
+    if priority_zone is None:
+        upgrades = list(_capacity_candidates(floor, best))
+        if upgrades:
+            pool = best.rooms + upgrades
+            chosen, _ = select(pool, floor, min(deadline-1, time.monotonic()+1), seed,
+                               incumbent=list(range(len(best.rooms))))
+            trial = Layout(chosen, best.corridor, best.centerlines, dict(best.diagnostics))
+            if score(chosen) > best_score and validate(floor, trial, enforce_shape=True)["passed"]:
+                best = working = trial
+                best_measurements = metrics(floor, best)
+                best_quality = quality_key(best_measurements)
+                best_score = score(chosen)
+                accepted += 1
+            notify("原房界内比较床位摆法", candidates=len(upgrades), best_beds=best_score[0])
     pruning_end = min(deadline-4, started+min(6.0, seconds*.12))
     while time.monotonic() < pruning_end:
         changed = False
@@ -284,17 +349,39 @@ def refine(floor, layout, seconds=60, seed=0, progress=None, *, priority_zone=No
                    working_accepted=working is proposal,
                    small_leftover_m2=candidate_metrics["small_leftover_m2"] if candidate_metrics else None)
         # 接受后重新检测剩余区；未接受则继续下一个真实剩余区。
+    # 旧图可能只剩细缝，没有足够大的搜索核心区。固定通路重新生成候选，
+    # 把原方案作为保底解，避免在比较床型之前直接结束。
+    if trials == 0 and priority_zone is None and time.monotonic() < deadline-3:
+        start = time.monotonic()
+        end = min(deadline-1, start+30)
+        # 互斥建模有独立的时间预算，先比较三种典型进深及附近事件，
+        # 避免大量几乎同尺寸的候选挤掉整数求解时间。
+        pool, generation = generate(floor, best.corridor, start+(end-start)*.4, max_depth_levels=4)
+        initial = list(range(len(pool), len(pool)+len(best.rooms)))
+        pool.extend(best.rooms)
+        chosen, choosing = select(pool, floor, end, seed, incumbent=initial)
+        proposal = Layout(chosen, best.corridor, best.centerlines, dict(best.diagnostics))
+        check = validate(floor, proposal)
+        measured = metrics(floor, proposal) if check["passed"] else None
+        better = measured is not None and quality_key(measured) > best_quality
+        trials += 1
+        if better:
+            best = proposal
+            best_measurements = measured
+            accepted += 1
+        notify("固定走廊比较单层、错位和上下铺", trial=trials, generation=generation, choosing=choosing,
+               accepted=better, valid=check["passed"], best_beds=score(best.rooms)[0])
     best.rooms.sort(key=lambda r: (round(r.net.centroid.y, 4), round(r.net.centroid.x, 4)))
     for i, room in enumerate(best.rooms, 1):
         room.id = f"R{i:03d}"
-    final = validate(floor, best)
+    final = validate(floor, best, enforce_shape=True)
     if not final["passed"]:
         raise RuntimeError("重排结果未通过最终几何校验")
     elapsed = time.monotonic()-started
     best.diagnostics = dict(best.diagnostics, engine="候选剪枝与通路房间联合重排-0.4.3",
                             case_digest=floor.digest, budget_seconds=seconds, seed=seed,
                             elapsed_seconds=elapsed, trace=trace, progress=trace,
-                            quality_priority=["实际床位最多", "小于最低单床面积的零碎余量最少", "客房净面积最大"],
+                            quality_priority=["实际床位最多", "减少狭长房和过长门前空段", "小于最低单床面积的零碎余量最少", "客房净面积最大"],
                             refinement=dict(engine="候选剪枝与通路房间联合重排-0.4.3",
                                             priority_zone=priority_zone,
                                             seconds=elapsed,

@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from layout_core.model import Floor, Layout
 from layout_core.validation import metrics, validate
-from .contracts import (CapabilitiesVO, ChatHistoryVO, ChatMessageDTO, ChatRunVO,
+from .contracts import (CapabilitiesVO, CanvasDecisionDTO, ChatHistoryVO, ChatMessageDTO, ChatRunVO,
                         DemolitionPreviewDTO, DemolitionPreviewVO, DrawingEditDTO,
                         ExampleVO, JobDTO, JobVO, LayoutVO, MetricsVO, ModelSettingsDTO,
                         ModelSettingsVO, ProjectVO, ResultVO, ReviewDTO, RulesUpdateDTO, SceneVO, WasteMarkDTO)
@@ -111,10 +111,10 @@ def create_app(root, token, examples_root=None, origins=None):
     @app.get("/api/capabilities",response_model=ResultVO[CapabilitiesVO])
     def capabilities():
         return dict(data=CapabilitiesVO(agent_enabled=models.snapshot()["configured"],tools=["list_projects","import_dxf","get_scene",
-                  "confirm_geometry","update_rules","inspect_unused_regions","solve_layout",
+                  "auto_boundary","confirm_geometry","update_rules","inspect_unused_regions","solve_layout",
                   "refine_layout","cancel_job","verify_layout","export_dxf_copy","draw_public_area",
                   "erase_object","undo_edit","mark_safety_exit","remove_safety_exit","project_chat",
-                  "inspect_layout_strategy"]))
+                  "inspect_layout_strategy","inspect_canvas","prepare_canvas"]))
 
     @app.get("/api/model/settings",response_model=ResultVO[ModelSettingsVO])
     def model_settings():
@@ -209,6 +209,10 @@ def create_app(root, token, examples_root=None, origins=None):
     @app.post("/api/projects/{project_id}/chat/runs/{run_id}/cancel",response_model=ResultVO[ChatRunVO])
     async def cancel_chat(project_id: str,run_id: str):
         return dict(data=await chat.cancel(project_id,run_id))
+
+    @app.post("/api/projects/{project_id}/chat/runs/{run_id}/canvas",response_model=ResultVO[ChatRunVO])
+    async def decide_canvas(project_id: str,run_id: str,request: CanvasDecisionDTO):
+        return dict(data=chat.decide_canvas(project_id,run_id,request))
 
     @app.get("/api/projects/{project_id}/layout",response_model=ResultVO[LayoutVO])
     def layout(project_id: str, result_id: str | None=None):

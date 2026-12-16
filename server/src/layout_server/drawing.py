@@ -1,6 +1,6 @@
 """独立 DXF 读取与场景合同；原实体保持只读，歧义通过 findings 返回。"""
 
-from collections import Counter
+from collections import Counter, defaultdict
 import hashlib
 import math
 from pathlib import Path
@@ -9,8 +9,10 @@ import re
 import ezdxf
 from ezdxf import disassemble, units
 from ezdxf.path import make_path
+from shapely import get_parts, union_all
+from shapely.errors import GEOSException
 from shapely.geometry import LineString, Polygon, mapping, shape
-from shapely.ops import unary_union
+from shapely.ops import polygonize, unary_union
 
 from layout_core.model import Floor, Rules, parts
 
@@ -53,21 +55,80 @@ def entity_obstacle(entity, *, strict=False):
     return LineString(points).buffer(.01,cap_style=2,join_style=2)
 
 
-def analyze(path, floor=None, millimeters_per_unit=None, origin=None):
+def _wall_gaps(network):
+    """仅连接同一直线上相向的悬空墙端。补线只用于识别，门洞仍可通行。"""
+    ends=defaultdict(list)
+    for segment in get_parts(network):
+        coords=segment.coords
+        if len(coords)<2:
+            continue
+        ends[coords[0]].append(coords[1])
+        ends[coords[-1]].append(coords[-2])
+    rows=defaultdict(list)
+    for point,neighbors in ends.items():
+        if len(neighbors)!=1:
+            continue
+        for axis in (0,1):
+            if abs(point[1-axis]-neighbors[0][1-axis])<1e-6:
+                rows[axis,point[1-axis]].append((point[axis],point,point[axis]-neighbors[0][axis]))
+    for row in rows.values():
+        row.sort()
+        for (x,a,dx),(y,b,dy) in zip(row,row[1:]):
+            if dx>0 and dy<0 and 0<y-x<=1.6:
+                yield LineString([a,b])
+
+
+def _infer_boundary(entities, candidates):
+    """优先使用专用图层，分段墙线按实际连接关系拼面，保留外墙的凹口。"""
+    explicit = [c for c in candidates if c["explicit"]]
+    if explicit:
+        return explicit
+
+    role = "boundary" if any(e["role"] == "boundary" and e.get("points") for e in entities) else "wall"
+    edges = [LineString(e["points"]) for e in entities if e["role"] == role and e.get("points")]
+    if not edges or any(edge.is_closed and not edge.is_simple for edge in edges):
+        return []
+    # 仅对构面副本消除 CAD 坐标换算的浮点尾差。
+    grid = 1e-6
+    try:
+        network = union_all(edges, grid_size=grid)
+        for attempt in range(2):
+            if attempt:
+                gaps=list(_wall_gaps(network))
+                if not gaps:
+                    break
+                network=union_all([network,*gaps],grid_size=grid)
+            shells=union_all(list(polygonize(network)),grid_size=grid)
+            # 单个房间也可能闭合，不能忽略外围尚未闭合的墙线。
+            if shells.is_empty or not shells.buffer(grid*2).covers(network):
+                continue
+            usable=[p for p in parts(shells) if p.is_valid and p.area>=4 and not p.buffer(-.5).is_empty]
+            return [dict(id=f"outline:{i}",layer="边界线" if role=="boundary" else "墙线轮廓",
+                         area_m2=p.area,explicit=False,geometry=mapping(p))
+                    for i,p in enumerate(sorted(usable,key=lambda p:-p.area))]
+    except GEOSException:
+        return []
+    return []
+
+
+def analyze(path, floor=None, millimeters_per_unit=None, origin=None, *, infer_boundary=True):
     source = Path(path)
     source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
     try:
         document = ezdxf.readfile(source)
     except (OSError, ezdxf.DXFError, UnicodeError) as error:
         raise ValueError("无法读取 DXF，请导出为有效的二维 DXF 后重试") from error
-    header_unit = int(document.header.get("$INSUNITS",0))
     detected = None
-    if header_unit:
-        try:
+    try:
+        header_unit = int(document.header.get("$INSUNITS",0))
+        if header_unit:
             detected = units.conversion_factor(header_unit,units.MM)
-        except (ValueError,TypeError):
-            pass
+    except (ValueError,TypeError,OverflowError):
+        pass
     scale = floor.source["scale"] if floor else millimeters_per_unit or detected
+    unit_source = "dxf" if detected else "default"
+    if floor or millimeters_per_unit:
+        unit_source = "floor" if floor else "manual"
     confirmed_unit = scale is not None
     scale = scale or 1.0
     if not math.isfinite(scale) or scale<=0:
@@ -180,20 +241,20 @@ def analyze(path, floor=None, millimeters_per_unit=None, origin=None):
             unclosed_structure+=1
         (columns if role=="column" else fixed).append(obstacle)
     candidates.sort(key=lambda v:(not v["explicit"],-v["area_m2"],v["id"]))
+    if floor is None and infer_boundary:
+        candidates=_infer_boundary(entities,candidates)
+    auto_boundary=candidates[0] if floor is None and infer_boundary and len(candidates)==1 else None
     candidates=candidates[:12]
     findings=[]
-    if not confirmed_unit:
-        findings.append("DXF 未标明可靠单位，请确认每图纸单位对应的毫米数")
     if unsupported:
         findings.append("存在未解析实体类型："+"、".join(f"{k}({v})" for k,v in unsupported.items()))
     if unclosed_structure:
         findings.append(f"{unclosed_structure} 个结构图层轮廓未闭合，请确认其保护范围")
-    explicit=[v for v in candidates if v["explicit"]]
-    auto_boundary=explicit[0] if len(explicit)==1 else None
-    if floor is None and auto_boundary is None:
-        findings.append("没有唯一的明确边界，请选择候选或在画布上标出可布范围")
-    if floor is None and auto_boundary is not None and confirmed_unit:
-        boundary=Polygon(auto_boundary["geometry"]["coordinates"][0])
+    if floor is None and infer_boundary and auto_boundary is None:
+        findings.append("图中有多个独立轮廓，请选择要排房的楼层。" if candidates else
+                        "未识别到完整的楼层轮廓，请检查图纸单位和外墙图层。")
+    if floor is None and auto_boundary is not None:
+        boundary=shape(auto_boundary["geometry"])
         masks=[]
         for objects in (fixed,columns):
             mask=unary_union(objects).intersection(boundary)
@@ -202,7 +263,8 @@ def analyze(path, floor=None, millimeters_per_unit=None, origin=None):
                 findings.append("与边界相交得到的零面积点线已显式排除，结构面积不变")
         floor=Floor(source.stem,boundary,*masks,Polygon(),Rules(),
                     source=dict(path=str(source.resolve()),sha256=source_hash,scale=scale,origin=list(origin)),
-                    provenance=dict(extraction="独立 DXF 解析，按明确图层保留结构和墙线",
+                    provenance=dict(extraction="DXF 边界图层" if auto_boundary["explicit"] else "DXF 闭合线网自动识别",
+                                    unit_source=unit_source,
                                     unverified=["实际安全出口及疏散距离","适用消防规则","公共配套需求"]))
     layers=[]
     for name,count in sorted(Counter(v["layer"] for v in entities).items()):
@@ -215,11 +277,10 @@ def analyze(path, floor=None, millimeters_per_unit=None, origin=None):
                 max(v[0] for v in converted),max(v[1] for v in converted)]
     if hashlib.sha256(source.read_bytes()).hexdigest()!=source_hash:
         raise RuntimeError("读取期间源 DXF 发生变化")
-    return dict(bounds=bounds,frame=dict(origin=list(origin),millimeters_per_unit=scale,
+    return dict(bounds=bounds,frame=dict(origin=list(origin),millimeters_per_unit=scale,unit_source=unit_source,
                                         unit_confirmed=confirmed_unit,axis="x_right_y_up",unit="m"),
                 layers=layers,entities=entities,boundary_candidates=candidates,
-                findings=findings,auto_confirmed=bool(floor and confirmed_unit and not unsupported
-                                                    and not unclosed_structure),
+                findings=findings,auto_confirmed=floor is not None,
                 recognized_floor=floor)
 
 

@@ -5,14 +5,17 @@ import hashlib
 from pathlib import Path
 import shutil
 
+from shapely.affinity import scale as scale_geometry
 from shapely.geometry import Point, Polygon, mapping
 from shapely.ops import unary_union
 
 from layout_core.export import dxf, svg
 from layout_core.model import Floor, Layout, Room, Rules, parts
+from layout_core.room_shape import conforms
 from layout_core.validation import metrics, validate
-from layout_core.symbols import display_symbol
+from layout_core.symbols import display_symbol, room_symbols
 from .drawing import analyze, display_floor, entity_obstacle
+from .editing import STATE_FIELDS
 from .source_edit import erasure_guides
 from .waste_marks import load_marks
 from .storage import atomic_json, new_id, read_json, valid_id
@@ -75,6 +78,17 @@ class ProjectService:
                      floor=display_floor(floor) if floor else None)
         atomic_json(folder/"scene.json",scene)
 
+    def _recognize(self, project, revision, scale=None):
+        source=self.repo.project_dir(project["id"])/"源图.dxf"
+        scene=analyze(source,millimeters_per_unit=scale)
+        floor=scene["recognized_floor"]
+        project.update(revision_id=revision,status="ready" if floor else "needs_review",
+                       unit_confirmed=scene["frame"]["unit_confirmed"],
+                       geometry_confirmed=bool(floor),findings=scene["findings"])
+        self._write_revision(project,revision,floor,scene)
+        self.repo.save_project(project)
+        return project
+
     def import_dxf(self, content, filename):
         filename=Path(filename.replace("\\","/")).name
         if not filename.lower().endswith(".dxf") or not filename[:-4].strip():
@@ -83,18 +97,10 @@ class ProjectService:
         with self.repo.lock:
             project=self.repo.create_project(filename[:-4],filename,content,digest)
             try:
-                scene=analyze(self.repo.project_dir(project["id"])/"源图.dxf")
-                floor=scene["recognized_floor"]
-                project.update(status="ready" if scene["auto_confirmed"] else "needs_review",
-                               unit_confirmed=scene["frame"]["unit_confirmed"],
-                               geometry_confirmed=scene["auto_confirmed"],
-                               findings=scene["findings"])
-                self._write_revision(project,project["revision_id"],floor,scene)
-                self.repo.save_project(project)
+                return self._recognize(project,project["revision_id"])
             except Exception:
                 shutil.rmtree(self.repo.project_dir(project["id"]))
                 raise
-        return project
 
     def _portable_floor(self, raw, project, revision, rules=None, *, edited_base=None):
         """复制已授权的标准输入，路径变更单独记账，不伪造原基准指纹。"""
@@ -164,12 +170,23 @@ class ProjectService:
                 raise
         return project
 
+    @staticmethod
+    def _geometry_lock(project, floor):
+        if project.get("reference_key") or project.get("reference"):
+            return "实图参考使用原有单位和边界"
+        if floor.demolition or floor.provenance.get("source_erasure") or floor.exits or not floor.public.is_empty:
+            return "如需调整单位或边界，请先撤销图纸标记和拆改"
+        if floor.provenance.get("exclusions"):
+            return "图纸包含原始禁区，已保留原有单位和边界"
+        return None
+
     def scene(self, project_id, revision_id=None):
         project=self.repo.project(project_id)
         revision=revision_id or project["revision_id"]
         value=read_json(self.repo.scene_path(project_id,revision))
         if value.get("floor") is not None:
             floor=Floor.read(self.repo.floor_path(project_id,revision))
+            value["floor"]["geometry_lock"]=self._geometry_lock(project,floor)
             value["floor"].setdefault("exit_markers",floor.exit_markers)
             value["floor"].setdefault("available_m2",floor.available.area)
             value["floor"]["erasure_guides"]=erasure_guides(floor,value["entities"])
@@ -180,29 +197,52 @@ class ProjectService:
             project=self.repo.project(project_id)
             self._idle(project)
             if project["revision_id"]!=request.revision_id:
-                raise ValueError("图纸版本已变化，请刷新后确认")
-            previous=self.scene(project_id)
+                raise ValueError("图纸版本已变化，请刷新后调整")
+            if request.auto_boundary and request.boundary_source:
+                raise ValueError("不能同时指定手绘范围和自动识别")
             source=self.repo.project_dir(project_id)/"源图.dxf"
-            scale=request.millimeters_per_unit or (previous["frame"]["millimeters_per_unit"]
-                    if previous["frame"]["unit_confirmed"] else None)
-            if scale is None:
-                raise ValueError("请确认图纸单位")
-            if (previous.get("floor") or {}).get("demolition"):
-                raise ValueError("已确认拆改的项目保持原边界；新增非承重隔墙开口请使用画布上的拆隔墙工具")
-            scene=analyze(source,millimeters_per_unit=scale,origin=previous["frame"]["origin"])
+            if hashlib.sha256(source.read_bytes()).hexdigest()!=project["source_sha256"]:
+                raise ValueError("源图已变化，请重新导入")
+            # 旧版未排房项目首次打开，以及修正缺失单位后，重新从源图推算范围。
+            if (project["status"]=="needs_review" and not request.boundary_source
+                    and not request.exclusions_source and not request.exits_source):
+                return self._recognize(project,new_id(),request.millimeters_per_unit)
+            old=None
+            if project["status"]=="ready":
+                old=Floor.read(self.repo.floor_path(project_id,request.revision_id))
+                reason=self._geometry_lock(project,old)
+                if reason:
+                    raise ValueError(reason)
+                if not request.auto_boundary and not request.boundary_source and request.millimeters_per_unit is None:
+                    raise ValueError("请指定新单位或可排房边界")
+            frame=read_json(self.repo.scene_path(project_id,request.revision_id))["frame"]
+            scale=request.millimeters_per_unit or frame["millimeters_per_unit"]
+            scene=analyze(source,millimeters_per_unit=scale,origin=frame["origin"],infer_boundary=request.auto_boundary)
+            if request.millimeters_per_unit is None:
+                scene["frame"].update(unit_source=frame.get("unit_source","dxf" if frame["unit_confirmed"] else "default"),
+                                      unit_confirmed=frame["unit_confirmed"])
             ox,oy=scene["frame"]["origin"]
             def coordinates(points):
                 return [((p.x-ox)*scale/1000,(p.y-oy)*scale/1000) for p in points]
-            if request.boundary_source:
-                boundary=Polygon(coordinates(request.boundary_source))
-            elif previous.get("floor"):
-                # 单位变更时重新按新单位解析，禁止保留旧尺度的几何。
-                recognized=scene.get("recognized_floor")
-                if recognized is None:
-                    raise ValueError("请重新指定可排房边界")
+            if request.auto_boundary:
+                recognized=scene["recognized_floor"]
+                if not recognized:
+                    raise ValueError("未识别到唯一的可排房范围，已保留原边界")
                 boundary=recognized.boundary
+                if (old and boundary.equals(old.boundary) and scale==frame["millimeters_per_unit"]
+                        and not request.exits_source and not request.exclusions_source):
+                    return project
+                extraction=recognized.provenance["extraction"]
+            elif request.boundary_source:
+                boundary=Polygon(coordinates(request.boundary_source))
+                extraction="用户指定可排房范围"
+            elif old:
+                # 保留已手绘的原图范围，按新单位同步缩放边界与底图。
+                ratio=scale/frame["millimeters_per_unit"]
+                boundary=scale_geometry(old.boundary,xfact=ratio,yfact=ratio,origin=(0,0))
+                extraction="用户调整图纸单位"
             else:
-                raise ValueError("请选择候选边界或在画布上标出范围")
+                raise ValueError("尚未识别到可排房范围，请检查图纸单位和外墙图层")
             if not boundary.is_valid or boundary.is_empty or boundary.area<4:
                 raise ValueError("可排房边界必须闭合、不自交且面积至少4平方米")
             fixed,columns=[],[]
@@ -223,16 +263,21 @@ class ProjectService:
             if any(not boundary.buffer(.05).covers(Point(xy)) for xy in exits):
                 raise ValueError("出口位置超出图纸边界")
             masks=[unary_union(parts(unary_union(v).intersection(boundary))) for v in (fixed,columns)]
-            floor=Floor(project["name"],boundary,*masks,Polygon(),Rules(),
+            floor=Floor(project["name"],boundary,*masks,Polygon(),old.rules if old else Rules(),
                         source=dict(path=str(source),sha256=project["source_sha256"],scale=scale,origin=[ox,oy]),
                         exits=[list(xy) for xy in exits],provenance=dict(
-                            extraction="独立 DXF 解析，用户确认边界、单位及保护对象",
+                            extraction=extraction,
+                            unit_source=scene["frame"]["unit_source"],
                             exclusions=exclusions,
                             confirmed_at_revision=project["revision_id"],
                             unverified=["适用消防规则及实际疏散距离","公共配套需求"]))
             revision=new_id()
+            scene["bounds"]=list(boundary.bounds)
             self._write_revision(project,revision,floor,scene)
-            project.update(revision_id=revision,status="ready",unit_confirmed=True,geometry_confirmed=True,
+            if old:
+                history=project.get("edit_history",[])+[{k:project.get(k) for k in STATE_FIELDS}]
+                project.update(edit_history=history[-30:],can_undo=True)
+            project.update(revision_id=revision,status="ready",unit_confirmed=scene["frame"]["unit_confirmed"],geometry_confirmed=True,
                            known_exits=len(exits),findings=scene["findings"],latest_result_id=None,
                            has_layout=False,reference=False)
             self.repo.save_project(project)
@@ -262,14 +307,25 @@ class ProjectService:
         if ident is None:
             raise FileNotFoundError("项目尚无完整方案")
         report=read_json(self.repo.result_dir(project_id,ident)/"report.json")
-        rooms=[]
+        rooms,shape_issues,desk_issues=[],[],[]
+        desk_count=loft_beds=0
         for room in report["layout"]["rooms"]:
             parsed=Room.from_dict(room)
-            rooms.append(dict(room,bed_symbols=[display_symbol(bed,parsed.net) for bed in parsed.beds]))
+            if not conforms(parsed):
+                shape_issues.append(parsed.id)
+            symbols,label=room_symbols(parsed,report["rules"]["bed_access"])
+            desks=[s["desk"] for s in symbols if "desk" in s]
+            if len(desks)!=parsed.count:
+                desk_issues.append(parsed.id)
+            desk_count+=len(desks)
+            loft_beds+=sum(d["loft"] for d in desks)
+            rooms.append(dict(room,bed_symbols=[display_symbol(symbol) for symbol in symbols],
+                              label_point=[label.x,label.y]))
         return dict(project_id=project_id,revision_id=report["revision_id"],result_id=ident,
                     waste_marks=load_marks(self.repo,project_id,ident),
-                    reference=report.get("reference",False),metrics=report["metrics"],
-                    validation=report["validation"],layout=dict(rooms=rooms,
+                    reference=report.get("reference",False),
+                    metrics=dict(report["metrics"],desk_count=desk_count,loft_beds=loft_beds),
+                    validation=dict(report["validation"],shape_violations=shape_issues,desk_issues=desk_issues),layout=dict(rooms=rooms,
                         corridor=report["layout"]["corridor"],centerlines=report["layout"]["centerlines"]),
                     seconds=report["elapsed_seconds"],budget_seconds=report["budget_seconds"],
                     case_digest=report["case_digest"])
@@ -286,9 +342,9 @@ class ProjectService:
         target=directory/"presentation.dxf"
         with self.repo.lock:
             previous=read_json(presentation) if presentation.is_file() else {}
-            if previous.get("version")!=4 or previous.get("report_sha256")!=expected or not target.is_file():
+            if previous.get("version")!=6 or previous.get("report_sha256")!=expected or not target.is_file():
                 result=dxf(floor,Layout.from_dict(report["layout"]),target)
-                atomic_json(presentation,dict(version=4,report_sha256=expected,roundtrip=result))
+                atomic_json(presentation,dict(version=6,report_sha256=expected,roundtrip=result))
         return target
 
     def unused_regions(self, project_id):

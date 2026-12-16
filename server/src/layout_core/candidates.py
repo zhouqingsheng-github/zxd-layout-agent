@@ -2,6 +2,7 @@
 
 import math
 import time
+from collections import Counter
 
 from shapely import get_coordinates, intersects, prepare
 from shapely.affinity import affine_transform
@@ -11,6 +12,7 @@ from shapely.ops import unary_union
 from .furnishing import make_room, min_width, transform
 from .model import parts
 from .reference import SINGLE_SIZES
+from .room_shape import MIN_BUNK_FRONTAGE, PREFERRED_ASPECT
 
 
 def frontages(corridor):
@@ -56,8 +58,13 @@ def depths(space, frontage, rules):
     wall = rules.corridor_wall+rules.partition
     values = {wall+rules.bed_width+rules.bed_access+.0001,
               wall+rules.bed_length+rules.bed_access+.0001,
+              wall+rules.bed_length+rules.bed_width+.0001,
               wall+rules.bed_length*2+.0001,
               wall+math.sqrt(2*rules.area_per_bed)}
+    # 上下铺可利用窄长的剩余空间，进深仍由两人的净面积反推。
+    for span in (max(MIN_BUNK_FRONTAGE, rules.bed_width + rules.bed_access),
+                 max(MIN_BUNK_FRONTAGE, rules.bed_width + rules.door_width)):
+        values.add(wall + max(2 * rules.area_per_bed / span, rules.bed_length + rules.bed_access) + .0001)
     values.update(wall+d for _,d in SINGLE_SIZES.values())
     # 搜索深度上限属于当前候选生成策略，不改变输入的最小面积和家具约束。
     limit = max(12, rules.bed_length*3+rules.bed_access+wall)
@@ -76,7 +83,12 @@ def depths(space, frontage, rules):
     for value in sorted(values):
         unique.setdefault(round(value, 2), value)
     target = wall+math.sqrt(2*rules.area_per_bed)
-    return sorted(unique.values(), key=lambda d: (abs(d-target), d))[:20]
+    order = sorted(unique.values(), key=lambda d: (abs(d-target), d))
+    # 限时深化先各试一次方形、双层窄长和常规纵列，再遍历相近深度。
+    compact = wall + max(2 * rules.area_per_bed / max(MIN_BUNK_FRONTAGE, rules.bed_width + rules.bed_access),
+                         rules.bed_length + rules.bed_access) + .0001
+    first = [min(order, key=lambda d: abs(d-v)) for v in (target, compact, wall+2*rules.bed_length)]
+    return list(dict.fromkeys(first + order))[:20]
 
 
 def cuts(a, b, width, shared_wall):
@@ -124,6 +136,7 @@ def generate(floor, corridor, deadline, count_types=(1, 2), extra_blocked=None, 
                 continue
             if time.monotonic() >= deadline:
                 return rooms, dict(frontages=len(fronts), all_frontages=len(all_fronts), candidates=len(rooms),
+                                   bed_layouts=dict(Counter(r.bed_layout for r in rooms)),
                                    attempted=attempted, depth_levels=level, truncated=True,
                                    available_depth_levels=available_levels, depth_level_limit=max_depth_levels)
             front, start, end, face = frontage
@@ -134,6 +147,13 @@ def generate(floor, corridor, deadline, count_types=(1, 2), extra_blocked=None, 
                 if width is None:
                     continue
                 widths = [width]
+                preferred_width = (depth-floor.rules.corridor_wall-floor.rules.partition) / PREFERRED_ASPECT + 2*floor.rules.partition
+                if preferred_width > width + 1e-5:
+                    widths.append(preferred_width)
+                if count > 1:
+                    flat = min_width(depth, count, floor.rules, single_level=True)
+                    if flat is not None and flat > width + 1e-5:
+                        widths.append(flat)
                 if count == 1:
                     for sample_width, sample_depth in SINGLE_SIZES.values():
                         depth_net = depth-floor.rules.partition-floor.rules.corridor_wall
@@ -154,5 +174,6 @@ def generate(floor, corridor, deadline, count_types=(1, 2), extra_blocked=None, 
                         if room is not None:
                             rooms.append(room)
     return rooms, dict(frontages=len(fronts), all_frontages=len(all_fronts), candidates=len(rooms), attempted=attempted,
+                       bed_layouts=dict(Counter(r.bed_layout for r in rooms)),
                        depth_levels=level_count, truncated=False,
                        available_depth_levels=available_levels, depth_level_limit=max_depth_levels)

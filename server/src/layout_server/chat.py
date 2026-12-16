@@ -6,6 +6,8 @@ import json
 import threading
 
 from layout_core.reference import LAYOUT_LESSONS
+from .canvas_actions import apply_plan, prepare
+from .canvas_intent import canvas_intent, canvas_query, merge_choices
 from .contracts import JobDTO, MarkSelectionDTO
 from .model_client import complete
 from .model_routing import route_message
@@ -24,11 +26,16 @@ SYSTEM="""你是ZXD酒店布局工作台的中文助手。先理解用户意图�
 包柱无需拆墙确认，勿引导用户框选拆除柱子。历史试排数据仅用于比较，不代表当前方案已变更。
 历史对话中“房间不能包柱”“包柱必须确认非承重”的说法有误，按上述规则纠正。涉及柱位布局时读取 inspect_layout_strategy。
 房间长宽可变，单/双人间优先，三人间只补充；目标是增加实际床位、减少浪费。布局交给求解器，不用语言伪造几何。
+多床房按独立床舱销售。常规单层、错位和上下铺均参与排房；每一铺都占用一份最低净面积。inspect_rooms 的 bed_layout 为 flat、staggered、bunk，level=2 表示上铺，不能把重叠投影当成两组上下铺。上下铺是规划候选，实际层高、梯位与消防仍需核实。
+每床一张独立书桌。inspect_rooms 的 desk.loft 表示上床下桌，仍只计一床。上下铺需要两张独立桌。按实际返回的桌数和床号核对，未配齐时须说明。架空床和书桌为示意尺寸，实际净高与构造需复核。
 大堂、前台、卫生区域、禁区通过区域工具画入约束，禁区禁止房间和通路穿越。用户未说明具体位置或范围时先问清位置，不能自行猜坐标。
 已有方案里的局部浪费分析可用画布或布局助手的“标记浪费”大致框选，再点“分析此处”。不要让用户手填角点、重画排房边界或用禁区标记浪费。
 “优化此处”和“优化全部标记”直接启动本地重排。分析时不要说工作台没有提交入口，不要求用户重复框选。仅有通过校验的增床结果才会应用，能撤销。
 收到本轮标记实测数据时以该选区为准，结合邻近房间和通路给具体利用建议。区分框内空余、房间、走廊、结构和公区，不能把分散空隙相加换算成可增床位。未附带标记时不要沿用历史标记当作当前选区。
-画布抹除可直接删除所选底图对象并更新可用面积，只有用户能在画布操作，助手不能代删底图。按当前版本读取面积，编辑不代表现场结构评估结论。
+你能操作当前画布。清理前可用 inspect_canvas 查底图，用 prepare_canvas 生成清理、框选抹除、绘制、浪费标记、拆隔墙或出口预览。预览需要用户确认，不能说已执行。不要重复历史对话中“助手不能清理底图”的说法。
+分析合并、扩大客房时先通过 inspect_room_merge 试算每组房号，按实测净面积和床位差给建议，不能把外接矩形当净面积。列方案时每项单独一行，用“方案A｜R001 + R002 合并”格式。只读试算不代表已改图。
+用户要求合并生成房时使用 prepare_canvas 的 merge_rooms 和 room_ids，直接预览两间或三间同向相邻房的合并。不要对生成房拆底图墙线、先删房、再优化。可减少床位，但须明确告知床位变化并由用户在预览中确认。
+默认清理辅助图元，不能用框选去替代拆墙或抹除整个混合图块。底图清理与删除客房、公区和出口是不同操作。按当前版本读取面积，编辑不代表现场结构评估结论。
 使用拆隔墙工具裁切局部墙线时须由用户逐范围确认非承重属性，不能通过语言猜测承重属性或代替用户勾选确认。A01至A04已确认范围无需重复确认。
 异步排房工具返回任务标识表示已提交，只有任务完成且独立校验通过才能报告最终床位。停止对话不会自动取消已提交的排房任务。
 几何校验通过不等于消防通过。缺少实际出口、适用消防条件和疏散距离时明确待核验。有限候选搜索不能声称全局最优或剩余区不可能利用。
@@ -78,7 +85,19 @@ class ChatService:
 
     def history(self, project_id):
         value=self._history(project_id)
-        return dict(messages=value["messages"],active_run_id=value.get("active_run_id"))
+        messages=value["messages"]
+        # 旧版把生成房误交给拆墙工具。只给同一方案中失败的那一轮补预览入口，不重放旧操作。
+        if len(messages)>=2 and not value.get("active_run_id"):
+            user,last=messages[-2:]
+            reply=user.get("content","").strip().upper()
+            if (reply in ("A","B","C") and user["role"]=="user" and last["role"]=="assistant"
+                    and any(e.get("name")=="prepare_canvas" and e.get("status")=="failed"
+                            and "墙线" in e.get("error","") for e in last.get("events",[]))):
+                current=self.repo.project(project_id).get("latest_result_id")
+                options=merge_choices(messages,current)
+                if reply in options:
+                    last["events"]=[*last["events"],dict(type="merge_choices",options={reply:options[reply]},result_id=current)]
+        return dict(messages=messages,active_run_id=value.get("active_run_id"))
 
     def busy(self, project_id=None):
         return any(not task.done() and (project_id is None or self.runs[ident]["project_id"] == project_id)
@@ -90,9 +109,14 @@ class ChatService:
 
     async def start(self, project_id, text, mode=None, reference_check=False, waste_mark=None):
         project=self.repo.project(project_id)
-        if not self.settings.snapshot()["configured"]:
-            raise ValueError("请先在模型配置中填写可用模型和API Key")
         history=self._history(project_id)
+        last=history["messages"][-1] if history["messages"] else {}
+        if text.strip().strip("。！!") in ("确认","接受","同意","确定","确认执行") and any(
+                e.get("action")=="merge_rooms" and e.get("status")=="pending" for e in last.get("events",[])):
+            raise ValueError("合并预览已就绪，请在预览里选好床数并点“确认合并”。")
+        command=canvas_intent(text,history["messages"],project.get("latest_result_id")) if not reference_check else None
+        if not command and not self.settings.snapshot()["configured"]:
+            raise ValueError("请先在模型配置中填写可用模型和API Key")
         if history.get("active_run_id"):
             raise ValueError("当前项目的助手仍在回复，请完成或停止后发送")
         previous=next((m.get("resolved_mode") for m in reversed(history["messages"])
@@ -100,10 +124,12 @@ class ChatService:
         original_text=text
         result_id=project.get("latest_result_id")
         recent=next((m for m in reversed(history["messages"]) if m["role"]=="user"),{})
-        target=optimization_target(self.repo,project,text,waste_mark,recent) if not reference_check else None
+        target=optimization_target(self.repo,project,text,waste_mark,recent) if not (reference_check or command or canvas_query(text)) else None
+        if command and (command["action"] in ("merge_rooms","choose_merge") or command.get("whole") or command.get("mark_number") or command.get("bounds")):
+            waste_mark=None
         if target:
             waste_mark=target
-        elif result_id and asks_for_all_marks(text) and (waste_mark or load_marks(self.repo,project_id,result_id)):
+        elif not command and result_id and asks_for_all_marks(text) and (waste_mark or load_marks(self.repo,project_id,result_id)):
             waste_mark=MarkSelectionDTO(result_id=waste_mark.result_id if waste_mark else result_id,scope="all")
         focus=analysis_context(self.repo,project_id,waste_mark) if waste_mark else None
         execute=target is not None
@@ -114,24 +140,29 @@ class ChatService:
             text=f"【全部标记 · {focus['count']} 处】{text}"
         elif focus:
             text=f"【标记 {focus['number']} · {focus['location']}】{text}"
-        reference_check=not focus and (reference_check or asks_for_trial(text))
+        reference_check=not command and not focus and (reference_check or asks_for_trial(text))
         if reference_check and not project.get("latest_result_id"):
             raise ValueError("请先生成完整布局，再按样例测算")
         request="按人工排房样例测算" if reference_check else original_text
-        config,mode,resolved,read_only=route_message(self.settings.private(),request,mode,previous,all_marks=all_marks)
+        if command:
+            config,mode,resolved,read_only={"model":"画布工具"},mode or "auto","normal",False
+        else:
+            config,mode,resolved,read_only=route_message(self.settings.private(),request,mode,previous,all_marks=all_marks)
+            read_only = read_only or canvas_query(request)
         ident=new_id()
         run=dict(id=ident,project_id=project_id,status="running",message=text,content="",events=[],
                  model="本地求解器" if execute else config["model"],mode=mode,resolved_mode=resolved,
-                 read_only=not execute and (bool(focus) or reference_check or read_only),
+                 read_only=not (execute or command) and (bool(focus) or reference_check or read_only),
                  created_at=now(),finished_at=None,error=None)
         self.runs[ident]=run
         history["messages"].append(dict(id=new_id(),role="user",content=text,created_at=now(),result_id=result_id))
         history["active_run_id"]=ident
         atomic_json(self._path(project_id),history)
         self._save_run(run)
-        retry=dict(text=original_text,mode=mode,waste_mark=waste_mark.model_dump()) if focus and not execute else None
+        retry=dict(text=original_text,mode=mode,waste_mark=waste_mark.model_dump()) if focus and not (execute or command) else None
         marked_request=JobDTO(revision_id=project["revision_id"],mode="refine",waste_mark=waste_mark) if execute else None
-        self.tasks[ident]=asyncio.create_task(self._run(run,history,config,project if reference_check else None,focus,retry,marked_request))
+        canvas_request=(command,waste_mark,project) if command else None
+        self.tasks[ident]=asyncio.create_task(self._run(run,history,config,project if reference_check else None,focus,retry,marked_request,canvas_request))
         return dict(run)
 
     def read(self, project_id, ident):
@@ -155,6 +186,42 @@ class ChatService:
             task.cancel()
             await asyncio.gather(task,return_exceptions=True)
         return self.read(project_id,ident)
+
+    def _canvas_preview(self, command, selection, snapshot):
+        with self.repo.lock:
+            current=self.repo.project(snapshot["id"])
+            if any(current.get(k)!=snapshot.get(k) for k in ("revision_id","latest_result_id")):
+                raise ValueError("图纸或方案已更新，请重新发起操作")
+            return prepare(self.tools.editor,snapshot["id"],command,selection)
+
+    @staticmethod
+    def _record_canvas(run, plan):
+        run["events"].append(dict(type="canvas",at=now(),**plan))
+        run.update(content=plan["summary"],status="completed",finished_at=now())
+
+    def decide_canvas(self, project_id, ident, decision):
+        # 客户端只提交确认决定，坐标、对象、预览指纹均以服务端保存的最近一次请求为准。
+        with self.repo.lock:
+            history=self._history(project_id)
+            last=history["messages"][-1] if history["messages"] else {}
+            if history.get("active_run_id") or last.get("id")!=ident or last.get("role")!="assistant":
+                raise ValueError("预览已过期，请使用最新一条画布请求")
+            run=self.read(project_id,ident)
+            plan=next((e for e in run["events"] if e["type"]=="canvas" and e["status"]=="pending"),None)
+            if not plan or run["read_only"] or run["status"]!="completed":
+                raise ValueError("当前没有待确认的画布操作")
+            if decision.decision=="cancel":
+                plan["status"]="canceled"
+                content="已取消本次操作，图纸未修改。"
+            else:
+                content=apply_plan(self.tools.editor,project_id,plan,decision)
+                plan["status"]="applied"
+            run["content"]=content
+            self.runs[ident]=run
+            self._save_run(run)
+            last.update(content=content,events=run["events"])
+            atomic_json(self._path(project_id),history)
+            return run
 
     async def _reference(self, run, history, config, project):
         event=dict(type="tool",name="measure_reference_layout",status="running",at=now())
@@ -180,10 +247,19 @@ class ChatService:
         history.setdefault("protocol_turns",[]).append([
             dict(role="user",content=run["message"]),dict(role="assistant",content=run["content"])])
 
-    async def _run(self, run, history, config, reference_project=None, focus=None, retry=None, marked_request=None):
+    async def _run(self, run, history, config, reference_project=None, focus=None, retry=None, marked_request=None, canvas_request=None):
         current=[]
         read_only=run["read_only"]
         try:
+            if canvas_request:
+                command, _, project = canvas_request
+                if command["action"] == "choose_merge":
+                    run["events"].append(dict(type="merge_choices",options=command["options"],result_id=project["latest_result_id"]))
+                    run.update(content="请选择要预览的合并方案，当前布局未修改。",status="completed",finished_at=now())
+                    return
+                plan=await asyncio.to_thread(self._canvas_preview,*canvas_request)
+                self._record_canvas(run,plan)
+                return
             if marked_request:
                 # 用户已经给出了执行指令和目标范围。无需模型推测坐标，也不开放其他编辑工具。
                 job=self.tools.jobs.submit(run["project_id"],marked_request)
@@ -262,6 +338,9 @@ class ChatService:
                             if name in self.tools.writes:
                                 performed[key]=result
                         event.update(status="completed")
+                        if name=="prepare_canvas":
+                            self._record_canvas(run,result)
+                            return
                         if name in ("start_layout","get_layout_job","cancel_layout"):
                             event.update(job_id=result["id"],job_status=result["status"])
                         output=dict(ok=True,data=result)

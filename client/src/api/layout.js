@@ -40,6 +40,7 @@ export const layoutApi = {
   chatSend: (id, text, mode, waste_mark) => call('POST', `/projects/${id}/chat/messages`, { text, mode, waste_mark }),
   chatRun: (id, run) => call('GET', `/projects/${id}/chat/runs/${run}`),
   chatCancel: (id, run) => call('POST', `/projects/${id}/chat/runs/${run}/cancel`),
+  decideCanvas: (id, run, data) => call('POST', `/projects/${id}/chat/runs/${run}/canvas`, data),
   rules: (id, data) => call('PUT', `/projects/${id}/rules`, data),
   submit: (id, data) => call('POST', `/projects/${id}/jobs`, data),
   cancel: (id) => call('POST', `/jobs/${id}/cancel`),

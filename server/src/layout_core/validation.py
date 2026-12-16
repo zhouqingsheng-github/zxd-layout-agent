@@ -7,10 +7,10 @@ from shapely import STRtree, line_merge, prepare
 from shapely.geometry import LineString, Point, box, shape
 from shapely.ops import polygonize, unary_union
 
+from .access import AREA_TOL, LENGTH_TOL, bed_opening, landing
+from .desks import check_desks, desks_for
 from .model import parts
-
-AREA_TOL = 1e-7
-LENGTH_TOL = 1e-5
+from .room_shape import violations
 
 
 def lines(geometry):
@@ -100,19 +100,6 @@ def topology(centerlines, width):
                         and bool(real) and collapsed == 0)
 
 
-def landing(room, width):
-    x, y, xx, yy = room.door.bounds
-    if room.front == "S":
-        return box(x, yy, xx, yy + width)
-    if room.front == "N":
-        return box(x, y - width, xx, y)
-    if room.front == "W":
-        return box(xx, y, xx + width, yy)
-    if room.front == "E":
-        return box(x - width, y, x, yy)
-    raise ValueError("未知房门朝向")
-
-
 def furniture_errors(room, rules):
     errors = []
     if room.count not in (1, 2, 3):
@@ -121,6 +108,12 @@ def furniture_errors(room, rules):
         return ["净空间为空或不连续"]
     if room.net.area + AREA_TOL < rules.area_per_bed * room.count:
         errors.append("人均净面积不足")
+    levels = room.levels
+    if (not isinstance(levels, list) or len(levels) != room.count or
+            any(type(level) is not int or level not in (1, 2) for level in levels)):
+        return errors + ["床位层号须与床实体一一对应，且只能为 1 或 2"]
+    if room.bed_layout not in ("flat", "staggered", "bunk") or (room.bed_layout == "bunk") != (2 in levels):
+        return errors + ["床型与上下铺层号不一致"]
     for i, bed in enumerate(room.beds):
         x, y, xx, yy = bed.bounds
         dims = sorted((xx-x, yy-y))
@@ -129,8 +122,12 @@ def furniture_errors(room, rules):
             errors.append("床实体尺寸错误")
         if bed.difference(room.net).area > AREA_TOL:
             errors.append("床不在房间净空间内")
-        if any(bed.intersection(b).area > AREA_TOL for b in room.beds[i+1:]):
+        if any(levels[i] == levels[j] and bed.intersection(room.beds[j]).area > AREA_TOL
+               for j in range(i+1, room.count)):
             errors.append("床实体重叠")
+        if levels[i] == 2 and sum(level == 1 and bed.equals(lower)
+                                  for lower, level in zip(room.beds, levels)) != 1:
+            errors.append("上铺必须与唯一的下铺投影完全重合")
     free = room.net.difference(unary_union(room.beds))
     entry = landing(room, rules.bed_access)
     if entry.difference(free).area > AREA_TOL:
@@ -141,7 +138,9 @@ def furniture_errors(room, rules):
     if reachable is None:
         return errors + ["门内通路无法进入可达空间"]
     # 通行者中心须到达床的真实边段；离床角至少半个通行净宽。
-    for bed in room.beds:
+    for bed, level in zip(room.beds, levels):
+        if level == 2 and not bed_opening(bed, reachable.buffer(LENGTH_TOL*2), entry.centroid, radius, True):
+            errors.append("上下铺入口未留出梯位和床侧净通行宽度")
         x, y, xx, yy = bed.bounds
         targets = []
         if yy-y >= 2*radius:
@@ -153,7 +152,7 @@ def furniture_errors(room, rules):
     return errors
 
 
-def validate(floor, layout):
+def validate(floor, layout, *, enforce_shape=False):
     r, errors = floor.rules, []
     try:
         exit_markers = floor.exit_markers
@@ -182,10 +181,19 @@ def validate(floor, layout):
         if not door_zone.covers(Point(marker["point"])):
             errors.append("已录入出口未接入走廊")
     rooms = layout.rooms
+    desk_issues = []
     tree = STRtree([v.envelope for v in rooms])
     for i, room in enumerate(rooms):
         tag = room.id or str(i+1)
         local = furniture_errors(room, r)
+        if not local:
+            issue = check_desks(room, r.bed_access, desks_for(room, r.bed_access))
+            if issue:
+                desk_issues.append(tag)
+                if enforce_shape or room.desks is not None:
+                    local.append(issue)
+            elif enforce_shape and room.desks is None:
+                local.append("新排房结果缺少书桌记录")
         if not room.envelope.is_valid or not room.net.is_valid or not room.door.is_valid:
             local.append("房实体无效")
         if not available.covers(room.envelope) and room.envelope.difference(available).area > AREA_TOL:
@@ -229,7 +237,11 @@ def validate(floor, layout):
             errors.append("单人房比例不满足输入范围")
     if not r.allow_residual_triples and any(v.count == 3 for v in rooms):
         errors.append("配置不允许三人房")
-    return dict(passed=not errors, errors=errors, topology=topo,
+    # 老方案仍可查看、导出、撤销；整层求解落盘前额外执行新版房型硬约束。
+    issues = violations(layout)
+    if enforce_shape and issues:
+        errors.append("净长宽比超过 3 或上下铺净开间不足 1.8 米："+"、".join(issues))
+    return dict(passed=not errors, errors=errors, topology=topo, shape_violations=issues, desk_issues=desk_issues,
                 fire_review="未验证：需要实际出口、适用规范及疏散距离",
                 known_exits=len(exit_markers))
 
@@ -253,7 +265,13 @@ def metrics(floor, layout):
                  available_m2=available.area, net_room_m2=net.area, room_wall_m2=walls.area,
                  door_m2=doors.area, corridor_m2=corridor.area, leftover_m2=leftover.area)
     ledger = fixed.area+public.area+forbidden.area+net.area+walls.area+doors.area+corridor.area+leftover.area
+    desks = [d for room in layout.rooms for d in desks_for(room, floor.rules.bed_access)]
     return dict(rooms=len(layout.rooms), beds=sum(v.count for v in layout.rooms),
+                desk_count=len(desks), loft_beds=sum(d.loft for d in desks),
+                shape_violations=len(violations(layout)),
+                shape_cost=sum(v.shape_cost for v in layout.rooms),
+                bed_layouts=dict(Counter(v.bed_layout for v in layout.rooms)),
+                upper_beds=sum(v.levels.count(2) for v in layout.rooms),
                 room_mix=dict(Counter(str(v.count) for v in layout.rooms)), **areas,
                 net_utilization=net.area/available.area if available.area else 0,
                 gross_net_utilization=net.area/boundary.area,
@@ -263,6 +281,8 @@ def metrics(floor, layout):
 
 
 def quality_key(measurements):
-    """床位优先，同床时先减少低于最低单床面积的余量，再增加净房面积。"""
-    return (measurements["beds"], -round(measurements["small_leftover_m2"], 6),
+    """先满足硬约束，床位相同时优先选择比例合理、入门空距更小的方案。"""
+    complete = measurements.get("desk_count", measurements["beds"]) == measurements["beds"]
+    return (complete and not measurements.get("shape_violations", 0), measurements["beds"],
+            -round(measurements.get("shape_cost", 0), 6), -round(measurements["small_leftover_m2"], 6),
             round(measurements["net_room_m2"], 6))

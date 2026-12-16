@@ -61,7 +61,7 @@ def solve(floor, seconds=120, seed=0, progress=None, strategy="joint", incumbent
     remaining = deadline-time.monotonic()-1
     if remaining >= 5:
         layout = refine(floor, layout, remaining, seed, phase_progress("联合重排"))
-    check = validate(floor, layout)
+    check = validate(floor, layout, enforce_shape=True)
     if not check["passed"]:
         raise RuntimeError("联合求解未通过最终验收")
     layout.diagnostics.update(engine="完整方案与剩余空间联合重排-0.3.0",

@@ -123,7 +123,8 @@ def _best_change(floor, layout, patch, corridor, deadline):
                     used = unary_union([r.envelope for r in rooms]).intersection(patch).area
                     if used <= AREA_TOL:
                         continue
-                    rank = (sum(r.count for r in rooms)-old_beds, used, -sum(r.count==3 for r in rooms),
+                    rank = (sum(r.count for r in rooms)-old_beds, -sum(r.shape_cost for r in rooms),
+                            used, -sum(r.count==3 for r in rooms),
                             -len(group), sum(r.net.area for r in rooms))
                     options.append((rank, group, rooms))
     # 空余处也可能独立开门。只搜索标记周边，候选必须实际使用本处余地。
@@ -136,7 +137,7 @@ def _best_change(floor, layout, patch, corridor, deadline):
         for room in new_rooms:
             used = room.net.intersection(patch).area
             if used > AREA_TOL:
-                options.append(((room.count,used,-int(room.count==3),0,room.net.area),[],[room]))
+                options.append(((room.count,-room.shape_cost,used,-int(room.count==3),0,room.net.area),[],[room]))
     for _, group, rooms in sorted(options, key=lambda v: v[0], reverse=True):
         remove = {r.id for r in group}
         frozen = [r for r in layout.rooms if r.id not in remove]

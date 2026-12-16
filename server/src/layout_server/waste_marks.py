@@ -9,6 +9,9 @@ from layout_core.model import Floor, Layout, parts
 from .storage import atomic_json, new_id, read_json
 
 
+RESOLVED_PATCH_M2 = 4.0
+
+
 def _location(boundary, center):
     x, y, right, top = boundary.bounds
     col = min(2, int((center.x - x) * 3 / (right - x)))
@@ -65,10 +68,18 @@ def selected_marks(repo, project_id, selection):
     return marks
 
 
-def remeasure_marks(repo, project_id, previous, result_id, floor, layout):
-    # 新方案上的标记按原框重新裁切，撤销时仍能拿到旧方案的原始数据。
+def remeasure_marks(repo, project_id, previous, result_id, floor, layout, *, resolve_gains=True):
+    # 只处理本次实际增床的标记。按最终布局重算整个原框，不能把多块零散余地相加。
     marks = load_marks(repo, project_id, previous)
-    updated = [dict(mark, **_measure(floor, layout, mark["bounds"])) for mark in marks]
+    changes = layout.diagnostics.get("refinement", {}).get("marked_changes", []) if resolve_gains else []
+    gained = {change["number"] for change in changes if change["gain"] > 0}
+    updated = []
+    for mark in marks:
+        measured = _measure(floor, layout, mark["bounds"])
+        if mark["number"] in gained and measured["largest_m2"] < RESOLVED_PATCH_M2:
+            continue
+        updated.append(dict(mark, **measured))
+    # 只写新方案，保留存续标记的编号和 ID，撤销时可以恢复优化前的全部标记。
     atomic_json(_path(repo, project_id, result_id), updated)
 
 
@@ -98,7 +109,9 @@ def update_marks(repo, project_id, result_id, request):
             if report["revision_id"] != project["revision_id"] or report["case_digest"] != floor.digest:
                 raise ValueError("方案与当前图纸不一致，请刷新后重试")
             data = _measure(floor, Layout.from_dict(report["layout"]), request.bounds)
-            number = max((m["number"] for m in marks), default=0) + 1
+            # 任务结果仍按原编号展示，避免新标记复用刚被取消的编号。
+            changes = report["layout"].get("diagnostics", {}).get("refinement", {}).get("marked_changes", [])
+            number = max((m["number"] for m in marks + changes), default=0) + 1
             marks.append(dict(id=new_id(), number=number, **data))
         atomic_json(path, marks)
         return marks

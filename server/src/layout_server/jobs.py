@@ -46,7 +46,7 @@ class JobManager:
             if project["revision_id"]!=request.revision_id:
                 raise ValueError("图纸版本已变化，请刷新后生成")
             if project["status"]!="ready":
-                raise ValueError("请先确认单位、边界及保护对象")
+                raise ValueError("尚未识别到唯一的可排房范围，请检查图纸单位和楼层轮廓")
             active=project.get("active_job_id")
             if active and self.repo.job(active)["status"] in ("queued","running","unknown"):
                 raise ValueError("该项目已有任务，或上次任务状态仍待核实")
@@ -192,7 +192,7 @@ class JobManager:
             floor=Floor.read(floor_path)
             report=read_json(output)
             layout=Layout.from_dict(report["layout"])
-            check=validate(floor,layout)
+            check=validate(floor,layout,enforce_shape=not value.get("mark_numbers"))
             actual=metrics(floor,layout)
             if report.get("case_digest")!=floor.digest or not check["passed"]:
                 raise ValueError("生成结果未通过输入指纹及独立几何验收")
@@ -226,8 +226,9 @@ class JobManager:
                         value.update(marked_changes=changes,baseline_beds=old_measurements["beds"],retained_previous=retained)
                         if not retained:
                             remeasure_marks(self.repo,project["id"],previous,result_id,floor,layout)
-                            history=project.get("edit_history",[])+[{k:project.get(k) for k in STATE_FIELDS}]
-                            project.update(edit_history=history[-30:],can_undo=True)
+                    if not retained and (value.get("mark_numbers") or old_measurements["shape_violations"]):
+                        history=project.get("edit_history",[])+[{k:project.get(k) for k in STATE_FIELDS}]
+                        project.update(edit_history=history[-30:],can_undo=True)
                 if not retained:
                     project.update(latest_result_id=result_id,has_layout=True,reference=False)
                     self.repo.save_project(project)
@@ -237,6 +238,8 @@ class JobManager:
             if value.get("mark_numbers"):
                 gain=actual["beds"]-value["baseline_beds"]
                 stage="未找到增床组合，保留原方案" if retained else f"标记重排增加 {gain} 床，已校验，可撤销"
+            elif previous and not retained and old_measurements["shape_violations"]:
+                stage=f"已调整狭长房，{old_measurements['beds']} 床 → {actual['beds']} 床，可撤销"
             else:
                 stage="已完成，保留更优已有方案" if retained else "独立几何校验与 DXF 回读完成"
             self._finish(value,"completed",stage)

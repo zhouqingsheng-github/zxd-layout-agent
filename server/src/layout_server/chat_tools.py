@@ -3,11 +3,15 @@
 from dataclasses import asdict
 import math
 
+from layout_core.desks import desks_for
 from layout_core.model import Floor, Layout
+from layout_core.symbols import desk_symbol
 from layout_core.reference import SINGLE_SIZES, measure
 from layout_core.refinement import column_zones, pockets
 from layout_core.validation import metrics, validate
 from .contracts import DrawingEditDTO, JobDTO, JobVO
+from .canvas_actions import KINDS, LABELS, inspect_source, prepare
+from .room_merge import merge_variants
 from .storage import now, read_json
 
 
@@ -23,10 +27,26 @@ class ChatTools:
         self.repo=projects.repo
         self.jobs=jobs
         self.editor=editor
-        self.writes={"start_layout","cancel_layout","draw_public_area","erase_object","undo_edit"}
+        self.writes={"start_layout","cancel_layout","draw_public_area","erase_object","undo_edit","prepare_canvas"}
         number=dict(type="number")
+        rectangle=dict(type="array",minItems=4,maxItems=4,items=number,description="米制矩形 [左,下,右,上]")
+        categories=dict(type="array",items=dict(type="string",enum=list(LABELS)))
+        merge_fields=dict(room_ids=dict(type="array",minItems=2,maxItems=3,items=dict(type="string")),
+                          keep_id=dict(type="string"),beds=dict(type="integer",minimum=1,maximum=3))
         self.tools=[
             function("get_project","读取当前图纸版本、真实布局统计、排房约束、保护范围及消防待验证项"),
+            function("inspect_canvas","按范围查找可独立清理的底图对象和残面，返回真实 ID、图层、范围和分类数量。默认只查辅助图元。",
+                     dict(bounds=rectangle,categories=categories)),
+            function("inspect_room_merge","只读试算合并两到三间相邻生成房，返回实测净面积及合并前后总床位、通路复核结果。",
+                     merge_fields,["room_ids"]),
+            function("prepare_canvas","生成待用户确认的清理、抹除、绘制、标记、合并或拆改预览。合并生成房用 merge_rooms 和 room_ids，不要拆墙或先删房。demolish 仅用于原始底图隔墙。",
+                     dict(action=dict(type="string",enum=["merge_rooms","clean","draw","add_mark","remove_mark","erase_room","erase_rooms","erase_public","demolish","mark_exit","remove_exit","undo"]),
+                          **merge_fields,
+                          bounds=rectangle, mark_number=dict(type="integer",minimum=1),
+                          point=dict(type="array",minItems=2,maxItems=2,items=number),
+                          kind=dict(type="string",enum=list(KINDS)), categories=categories,
+                          target_id=dict(type="string",description="已查到的底图对象、客房或出口编号")),
+                     ["action"]),
             function("inspect_unused_regions","检查已扣除结构、房间和走廊后的真实剩余区域；面积不代表可新增床位",
                      dict(min_area_m2=dict(type="number",minimum=0),limit=dict(type="integer",minimum=1,maximum=20))),
             function("inspect_rooms","列出真实房间摘要；提供房号时读取该房间净空间、房界、房门和床实体的精确米制几何，附当前版本与结果来源",
@@ -71,13 +91,14 @@ class ChatTools:
             value.update(bounds_m=list(floor.boundary.bounds),unit="m",axis="x_right_y_up",rules=asdict(floor.rules),
                          boundary_m2=floor.boundary.area,available_m2=floor.available.area,
                          erased_source_count=len(floor.provenance.get("source_erasure",{}).get("handles",[])),
-                         public_areas=floor.provenance.get("public_areas",[]),
+                         public_areas=floor.provenance.get("public_areas",[]),exit_markers=floor.exit_markers,
                          approved_demolition=floor.demolition["approved_ids"] if floor.demolition else [],
                          column_policy="房间可包柱，不需拆墙确认。柱体保留并扣除占地，床、门和通道避让。",
                          complete_fire_review=False)
         if project["has_layout"]:
             layout=self.projects.layout(project_id)
-            value.update(metrics=layout["metrics"],validation=layout["validation"],reference=layout["reference"])
+            value.update(metrics=layout["metrics"],validation=layout["validation"],reference=layout["reference"],
+                         marks=[dict(number=m["number"],bounds=m["bounds"]) for m in layout["waste_marks"]])
         return value
 
     @staticmethod
@@ -114,6 +135,21 @@ class ChatTools:
             raise ValueError("工具参数字段不符")
         if name=="get_project":
             return self.project_info(project_id)
+        if name=="inspect_canvas":
+            scene=self.projects.scene(project_id)
+            if not scene.get("floor"):
+                raise ValueError("尚未识别到楼层范围")
+            frames=[arguments["bounds"]] if "bounds" in arguments else []
+            items,remnants,counts=inspect_source(self.editor,scene,frames,arguments.get("categories"))
+            return dict(counts=counts,objects=[{k:v for k,v in e.items() if k!="handle"} for e in items[:40]],
+                        remnants=remnants[:40],revision_id=scene["revision_id"],unit="m")
+        if name=="prepare_canvas":
+            return prepare(self.editor,project_id,arguments)
+        if name=="inspect_room_merge":
+            project=self.repo.project(project_id)
+            options=merge_variants(self.repo,project,arguments)
+            return dict(result_id=project["latest_result_id"],geometry_passed=True,fire_verified=False,
+                        options=[{k:v for k,v in option.items() if k not in ("merged_room","merge_digest")} for option in options])
         if name=="inspect_unused_regions":
             minimum=arguments.get("min_area_m2",0)
             limit=arguments.get("limit",8)
@@ -149,11 +185,14 @@ class ChatTools:
             result=[]
             for room in selected:
                 geometry=room.to_dict()
-                value=dict(id=room.id,beds=room.count,net_area_m2=room.net.area,
+                desks=desks_for(room,floor.rules.bed_access)
+                value=dict(id=room.id,beds=room.count,bed_layout=room.bed_layout,net_area_m2=room.net.area,
+                           desks=len(desks),loft_beds=sum(d.loft for d in desks),
                            bounds=list(room.net.bounds),door=geometry["door"])
                 if room_id is not None:
                     value.update(envelope=geometry["envelope"],net=geometry["net"],
-                                 bed_entities=[dict(index=i+1,geometry=bed)
+                                 bed_entities=[dict(index=i+1,level=room.levels[i],geometry=bed,
+                                                    desk=desk_symbol(room.id,i+1,desks[i]) if desks else None)
                                                for i,bed in enumerate(geometry["beds"])])
                 result.append(value)
             return dict(rooms=result,unit="m",axis="x_right_y_up",
@@ -183,7 +222,7 @@ class ChatTools:
         if name in ("draw_public_area","erase_object","undo_edit"):
             if name=="erase_object" and (arguments.get("target_type") not in ("room","public")
                                         or set(arguments)-{"revision_id","target_type","target_id"}):
-                raise ValueError("底图对象请在画布上直接选中抹除")
+                raise ValueError("底图对象请用 inspect_canvas 检查，再用 prepare_canvas 预览清理范围")
             action={"draw_public_area":"draw_public","erase_object":"erase","undo_edit":"undo"}[name]
             self.editor.apply(project_id,DrawingEditDTO(action=action,**arguments))
             return self.project_info(project_id)

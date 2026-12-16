@@ -55,7 +55,7 @@ async function confirmRemoval() {
           <button class="project-select" @click="store.select(project.id); emit('selected')" :disabled="Boolean(store.action)"
             :title="project.filename" :aria-current="store.selectedId === project.id ? 'page' : undefined">
             <FileOutlined class="project-file-icon" />
-            <span class="project-name">{{ project.filename }}<small v-if="project.reference">实图验证参考</small><small v-else-if="project.status === 'needs_review'">待确认图纸</small></span>
+            <span class="project-name">{{ project.filename }}<small v-if="project.reference">实图验证参考</small><small v-else-if="project.status === 'needs_review'">范围待识别</small></span>
           </button>
           <button class="project-remove" title="移除项目" :aria-label="`移除项目 ${project.filename}`"
             :disabled="Boolean(store.action)" @click="requestRemoval(project)"><DeleteOutlined /></button>

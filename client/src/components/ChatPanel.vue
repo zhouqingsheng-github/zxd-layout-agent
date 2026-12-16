@@ -5,8 +5,9 @@ import { ArrowUpOutlined, CheckOutlined, CloseOutlined, LoadingOutlined, Setting
 import { layoutApi } from '../api/layout'
 import { useWorkspace } from '../stores/workspace'
 import MarkdownIt from 'markdown-it'
+import CanvasAction from './CanvasAction.vue'
 
-const emit = defineEmits(['model'])
+const emit = defineEmits(['model', 'view'])
 const store = useWorkspace()
 const markdown = new MarkdownIt({ html: false, breaks: true, linkify: false }).disable('image')
 const messages = ref([])
@@ -28,6 +29,36 @@ let sequence = 0
 let refreshedEvents = 0
 const toolNames = { get_project: '读取图纸与布局', inspect_unused_regions: '检查剩余空间', inspect_rooms: '读取房间', inspect_layout_strategy: '分析重排区域与相邻房间', measure_reference_layout: '按样例试排并校验', verify_layout: '独立几何核验', start_layout: '提交排房任务', get_layout_job: '读取任务进度', cancel_layout: '取消排房任务', draw_public_area: '绘制公区', erase_object: '抹除对象', undo_edit: '撤销编辑' }
 const writes = new Set(['start_layout', 'cancel_layout', 'draw_public_area', 'erase_object', 'undo_edit'])
+Object.assign(toolNames, { inspect_canvas: '检查底图对象', inspect_room_merge: '试算房间合并', prepare_canvas: '生成画布预览' })
+const pendingCanvas = computed(() => {
+  const last = messages.value.at(-1)
+  return !active.value && last?.role === 'assistant' && last.status === 'completed' &&
+    last.events?.find(event => event.type === 'canvas' && event.status === 'pending')
+})
+const mergeOptions = computed(() => {
+  if (active.value || !store.layout) return null
+  return messages.value.at(-1)?.events?.find(event =>
+    event.type === 'merge_choices' && event.result_id === store.layout.result_id)?.options
+})
+
+async function decideCanvas(decision) {
+  if (!pendingCanvas.value || sending.value) return
+  const id = store.selectedId, run = messages.value.at(-1).id
+  sending.value = true
+  failure.value = ''
+  try {
+    const result = await layoutApi.decideCanvas(id, run, decision)
+    if (id !== store.selectedId) return
+    const item = messages.value.find(m => m.id === run)
+    if (item) Object.assign(item, { content: result.content, events: result.events })
+    if (decision.decision === 'apply') {
+      await store.refreshFromServer()
+      if (id === store.selectedId && !store.selectedMark) store.markId = ''
+    }
+    await scrollToEnd()
+  } catch (error) { failure.value = error.message }
+  finally { sending.value = false }
+}
 const items = computed(() => active.value ? [...messages.value, { ...active.value, role: 'assistant' }] : messages.value)
 function render(content) { return markdown.render(content || '') }
 function relatedJob(item) {
@@ -36,7 +67,36 @@ function relatedJob(item) {
 }
 const jobLabels = { queued: '等待中', running: '生成中', completed: '已完成', canceled: '已取消', failed: '失败', timed_out: '超时', unknown: '待核实' }
 
-async function scrollToEnd() { await nextTick(); if (list.value) list.value.scrollTop = list.value.scrollHeight }
+// 调宽后每条消息的行数会变，按正在阅读的消息恢复位置。没有锚点时跟随最新回复。
+let reading = null
+let listWidth, listHeight
+function trackScroll({ target }) {
+  // 浏览器重新排版触发的滚动可能早于 ResizeObserver。
+  if (!target.clientHeight || target.clientWidth !== listWidth || target.clientHeight !== listHeight) return
+  const top = target.scrollTop
+  reading = null
+  if (target.scrollHeight - target.clientHeight - top < 2) return
+  const item = Array.from(target.children).find(child => child.offsetTop + child.offsetHeight > top)
+  if (item) reading = { item, fraction: (top - item.offsetTop) / item.offsetHeight }
+}
+watch(list, (element, _, onCleanup) => {
+  if (!element) return
+  const observer = new ResizeObserver(() => {
+    listWidth = element.clientWidth
+    listHeight = element.clientHeight
+    if (!listHeight) return
+    element.scrollTop = reading && element.contains(reading.item)
+      ? reading.item.offsetTop + reading.item.offsetHeight * reading.fraction
+      : element.scrollHeight
+  })
+  observer.observe(element)
+  onCleanup(() => observer.disconnect())
+})
+async function scrollToEnd() {
+  await nextTick()
+  reading = null
+  if (list.value) list.value.scrollTop = list.value.scrollHeight
+}
 async function load() {
   const current = ++sequence
   const id = store.selectedId
@@ -71,7 +131,9 @@ function schedule() {
         const history = await layoutApi.chatHistory(id)
         if (current !== sequence) return
         messages.value = history.messages; active.value = null
-        await store.refreshFromServer()
+        const view = run.events.find(event => event.type === 'canvas' && event.status === 'view')
+        if (view) emit('view', view)
+        else await store.refreshFromServer()
         await scrollToEnd()
       } else schedule()
     } catch (error) { failure.value = `对话连接中断：${error.message}。刷新后可继续核实原会话。` }
@@ -83,6 +145,14 @@ const canAnalyze = computed(() => canOptimize.value && model.value?.configured)
 const markJob = computed(() => store.jobs.find(job => job.mark_numbers?.length && (
   job.result_id === store.layout?.result_id || (job.baseline_result_id === store.layout?.result_id &&
   (job.retained_previous || !job.result_id)))))
+const appliedMarkJob = computed(() => Boolean(store.layout && markJob.value?.result_id === store.layout.result_id))
+const markSummary = computed(() => {
+  const activeNumbers = new Set(store.marks.map(mark => mark.number))
+  return (markJob.value?.marked_changes || []).map(change => {
+    const canceled = appliedMarkJob.value && !activeNumbers.has(change.number)
+    return `标记 ${change.number} +${change.gain}${canceled ? '（已取消）' : ''}`
+  }).join(' · ')
+})
 const allMarksDraft = computed(() => store.marks.length && /^(?:请|帮我|请帮我)?(?:整体分析|分析全部标记|综合分析|分析所有标记)/.test(draft.value.trim()))
 
 async function send(text, attachMark = typeof text !== 'string', retry = null) {
@@ -132,7 +202,7 @@ onBeforeUnmount(() => { clearTimeout(timer); sequence++ })
       <span v-else>{{ model?.model || '模型待配置' }}</span>
       <a-button type="text" size="small" aria-label="模型配置" @click="emit('model')"><SettingOutlined /></a-button>
     </div>
-    <div class="chat-messages" ref="list" aria-live="polite">
+    <div class="chat-messages" ref="list" aria-live="polite" @scroll="trackScroll">
       <a-spin v-if="loading" class="chat-history-loading" />
       <div v-else-if="!items.length" class="chat-welcome"><h3>一起调整这张图</h3><p>可以问当前床位和空间利用情况，也可以让我检查剩余区域、生成或继续优化布局。</p><button @click="send('先用工具检查这张图当前的床位数、净利用率和剩余面积，不要修改图纸。')" :disabled="!model?.configured">检查当前布局</button><button @click="send('请检查剩余空间，说明哪些区域值得继续优化，不要修改图纸。')" :disabled="!model?.configured">看看剩余空间</button></div>
       <article v-for="item in items" :key="item.id" class="chat-message" :class="item.role">
@@ -142,6 +212,15 @@ onBeforeUnmount(() => { clearTimeout(timer); sequence++ })
         </div>
         <div class="chat-message-content" v-if="item.content && item.role === 'user'">{{ item.content }}</div>
         <div class="chat-message-content markdown" v-else-if="item.content" v-html="render(item.content)"></div>
+        <CanvasAction v-if="pendingCanvas && item.id === messages.at(-1)?.id" :key="item.id" :plan="pendingCanvas" :sending="sending" @decide="decideCanvas" />
+        <div v-if="mergeOptions && item.id === messages.at(-1)?.id" class="merge-options">
+          <a-button v-for="(option, letter) in mergeOptions" :key="letter" size="small"
+            :disabled="!canOptimize" @click="send('预览方案 ' + letter, false)">
+            预览 {{ letter }} · {{ option.room_ids.join(' + ') }}
+          </a-button>
+        </div>
+        <a-button v-if="!active && item.id === messages.at(-1)?.id && item.events?.some(e => e.type === 'canvas' && e.can_expand)"
+          type="link" size="small" :disabled="sending" @click="send('预览整张底图清理', false)">预览整图清理</a-button>
         <div v-if="item.events?.some((e) => e.type === 'tool')" class="chat-tool-events"><div v-for="(event, index) in item.events.filter((e) => e.type === 'tool')" :key="index" :class="event.status"><LoadingOutlined v-if="event.status === 'running'" spin /><CloseOutlined v-else-if="event.status === 'failed'" /><CheckOutlined v-else /><span>{{ toolNames[event.name] || event.name }}{{ event.status === 'failed' ? ' · 未完成' : '' }}</span></div></div>
         <div v-if="item.status === 'running'" class="chat-working"><LoadingOutlined spin />{{ item.events?.at(-1)?.name === 'measure_reference_layout' ? '正在本地试排，预算 75 秒…' : item.events?.at(-1)?.label || '正在回复…' }}</div>
         <p v-if="item.error" class="chat-message-error">{{ item.error }}
@@ -153,8 +232,8 @@ onBeforeUnmount(() => { clearTimeout(timer); sequence++ })
       <div v-if="failure" class="chat-failure" role="alert">{{ failure }}<button @click="load">刷新会话</button></div>
     </div>
     <div class="chat-composer">
-      <section v-if="store.marks.length" class="waste-picker attached" aria-label="当前方案的浪费标记">
-        <div class="waste-row">
+      <section v-if="store.marks.length || appliedMarkJob" class="waste-picker attached" aria-label="当前方案的浪费标记">
+        <div v-if="store.marks.length" class="waste-row">
           <select v-model="store.markId" aria-label="选择浪费标记">
             <option value="">已标记 {{ store.marks.length }} 处 · 不附带标记</option>
             <option v-for="m in store.marks" :key="m.id" :value="m.id">标记 {{ m.number }} · {{ m.location }}</option>
@@ -173,25 +252,30 @@ onBeforeUnmount(() => { clearTimeout(timer); sequence++ })
           <a-button size="small" :disabled="!canAnalyze" @click="send('这里感觉有些浪费，请结合框内空余、相邻房间和走廊分析如何优化，只给建议。', true)">分析此处</a-button>
           <a-button size="small" type="primary" :disabled="!canOptimize" @click="store.generate('refine', null, 'single')">优化此处</a-button>
         </div>
-        <div class="waste-row waste-all">
+        <div v-if="store.marks.length" class="waste-row waste-all">
           <a-button size="small" :disabled="!canAnalyze" @click="send('整体分析全部浪费标记，逐处说明空间利用建议、可联动的房间和优化优先级，只给建议。', 'all')">分析全部标记</a-button>
           <a-button size="small" type="primary" :disabled="!canOptimize" @click="store.generate('refine', null, 'all')">优化全部标记</a-button>
         </div>
         <div v-if="markJob" class="mark-outcome" role="status">
           <strong>{{ markJob.stage }}</strong>
-          <span v-if="markJob.marked_changes?.length">{{ markJob.marked_changes.map(c => '标记 ' + c.number + ' +' + c.gain).join('  ·  ') }}</span>
-          <button v-if="markJob.result_id === store.layout?.result_id && store.selected.can_undo" class="waste-remove" :disabled="!canOptimize" @click="store.editDrawing({action: 'undo'})">恢复至 {{ markJob.baseline_beds }} 床</button>
+          <span v-if="markSummary">{{ markSummary }}</span>
+          <button v-if="appliedMarkJob && store.selected?.can_undo" class="waste-remove" :disabled="!canOptimize" @click="store.editDrawing({action: 'undo'})">恢复至 {{ markJob.baseline_beds }} 床</button>
         </div>
       </section>
-      <p v-if="!model?.configured" class="field-note">先配置模型后开始对话。<button @click="emit('model')">打开模型配置</button></p>
-      <a-textarea v-model:value="draft" :placeholder="store.selectedMark ? '想了解标记范围里的哪些问题？' : '说说你想怎样调整布局…'" :auto-size="{ minRows: 3, maxRows: 6 }" :maxlength="12000" :disabled="!model?.configured || !store.selectedId || loading" @keydown="keyDown" />
+      <p v-if="!model?.configured" class="field-note">可直接使用画布指令。<button @click="emit('model')">配置模型进行分析</button></p>
+      <a-textarea v-model:value="draft" :placeholder="store.selectedMark ? '清理此处、画禁区或分析空间…' : '清理底图、调整布局或提问…'" :auto-size="{ minRows: 3, maxRows: 6 }" :maxlength="12000" :disabled="!store.selectedId || loading" @keydown="keyDown" />
       <div class="chat-composer-actions">
         <span v-if="allMarksDraft">全部 {{ store.marks.length }} 处标记 · 仅分析</span>
         <span v-else-if="store.selectedMark">标记 {{ store.selectedMark.number }} · 说“帮我加床”执行重排</span>
         <span v-else>Enter 发送 · Shift+Enter 换行</span>
         <a-button v-if="active" size="small" @click="cancel"><StopOutlined />停止</a-button>
-        <a-button v-else type="primary" size="small" aria-label="发送对话" :loading="sending" :disabled="!draft.trim() || !model?.configured" @click="send()"><ArrowUpOutlined /></a-button>
+        <a-button v-else type="primary" size="small" aria-label="发送对话" :loading="sending" :disabled="!draft.trim() || !store.selectedId" @click="send()"><ArrowUpOutlined /></a-button>
       </div>
     </div>
   </div>
 </template>
+
+<style scoped>
+.merge-options { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.merge-options .ant-btn { color: var(--accent); font-size: 12px; }
+</style>
